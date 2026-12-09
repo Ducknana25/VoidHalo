@@ -11,7 +11,7 @@ Transparent circular desktop audio visualizer for Windows 10/11. Captures system
 - **Hollow Halo / Solid Core (`H`):** Frame your wallpaper inside a transparent neon ring, or drop any image onto the center disc.
 - **Styles & Layouts (`M` / `L`):** Filled Wave or Gradient Bars across 5 layouts (Mirrored, L/R Stereo Split, 360 Flow, Orbit, Oscilloscope).
 - **6 Color Themes (`C`):** Cyan-Mint, Abyss Violet, Crimson Ember, Sakura Neon, Amber Espresso, Monochrome Ice.
-- **Low CPU:** Sleeps automatically when audio stops (~0.05% CPU), plus a 30 FPS Eco Mode and System Tray controls.
+- **Low CPU:** Sleeps automatically when audio stops (<1% idle CPU), plus a 30 FPS Eco Mode and System Tray controls.
 
 <details>
 <summary><strong>Preview all 6 color themes</strong></summary>

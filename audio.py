@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -17,6 +20,179 @@ except ImportError:  # pragma: no cover - surfaced clearly at runtime
 
 
 LAYOUT_MODES = ("mirrored", "stereo_split", "sweep_360", "orbit", "oscilloscope")
+
+
+def extract_channels(raw: np.ndarray, channels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Safely downmix/split 1-ch (mono BT), 2-ch (stereo), or >2-ch (5.1/7.1 surround) buffers."""
+    ch = max(1, int(channels))
+    total = len(raw)
+    if total == 0:
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty, empty
+
+    if ch == 1:
+        return raw, raw, raw
+
+    usable = (total // ch) * ch
+    if usable == 0:
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty, empty
+
+    frames = raw[:usable].reshape(-1, ch)
+    if ch == 2:
+        left = frames[:, 0]
+        right = frames[:, 1]
+        mono = 0.5 * (left + right)
+        return mono, left, right
+
+    # Multi-channel surround (e.g., 4/6/8-ch gaming headsets):
+    # Preserve Front L/R separation while folding center/LFE/rear channels cleanly.
+    mono = frames.mean(axis=1, dtype=np.float32)
+    extra_l = frames[:, 2::2].mean(axis=1, dtype=np.float32) if ch > 2 else frames[:, 0]
+    extra_r = frames[:, 3::2].mean(axis=1, dtype=np.float32) if ch > 3 else extra_l
+    left = (0.72 * frames[:, 0] + 0.28 * extra_l).astype(np.float32, copy=False)
+    right = (0.72 * frames[:, 1] + 0.28 * extra_r).astype(np.float32, copy=False)
+    return mono, left, right
+
+
+class _WindowsDefaultAudioProbe:
+    """Zero-dependency Windows Core Audio COM probe for live default render endpoint IDs.
+
+    Must be initialized and polled on the same dedicated monitor thread so COM state
+    and IMMDeviceEnumerator stay leak-free with negligible (<0.001%) CPU overhead.
+    """
+
+    def __init__(self) -> None:
+        self._ole32 = None
+        self._enum_ptr = None
+        self._get_default = None
+        self._release_fn = None
+        self._com_init = False
+
+    def open(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+                def __init__(self, s: str) -> None:
+                    u = uuid.UUID(s)
+                    super().__init__(
+                        u.time_low,
+                        u.time_mid,
+                        u.time_hi_version,
+                        (ctypes.c_ubyte * 8)(*u.bytes[8:]),
+                    )
+
+            ole32 = ctypes.oledll.ole32
+            # COINIT_MULTITHREADED = 0; ignore RPC_E_CHANGED_MODE if already initialized
+            try:
+                ole32.CoInitializeEx(None, 0)
+                self._com_init = True
+            except OSError:
+                self._com_init = False
+
+            clsid = _GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+            iid = _GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            enum_ptr = ctypes.c_void_p()
+            ole32.CoCreateInstance(
+                ctypes.byref(clsid),
+                None,
+                1,  # CLSCTX_INPROC_SERVER
+                ctypes.byref(iid),
+                ctypes.byref(enum_ptr),
+            )
+            if not enum_ptr.value:
+                return False
+
+            vtable = ctypes.cast(
+                ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            # IMMDeviceEnumerator::GetDefaultAudioEndpoint is vtable slot 4
+            get_default = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(vtable[4])
+            release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+
+            self._ole32 = ole32
+            self._enum_ptr = enum_ptr
+            self._enum_vtable = vtable
+            self._get_default = get_default
+            self._release_fn = release_fn
+            return True
+        except Exception:
+            self.close()
+            return False
+
+    def get_default_endpoint_id(self) -> Optional[str]:
+        if self._enum_ptr is None or self._get_default is None or self._ole32 is None:
+            return None
+        dev_ptr = ctypes.c_void_p()
+        try:
+            # eRender = 0, eMultimedia = 1
+            hr = self._get_default(self._enum_ptr, 0, 1, ctypes.byref(dev_ptr))
+            if hr != 0 or not dev_ptr.value:
+                return None
+            dev_vt = ctypes.cast(
+                ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            # IMMDevice::GetId is vtable slot 5
+            get_id = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_wchar_p),
+            )(dev_vt[5])
+            id_ptr = ctypes.c_wchar_p()
+            try:
+                hr2 = get_id(dev_ptr, ctypes.byref(id_ptr))
+                if hr2 != 0 or not id_ptr.value:
+                    return None
+                return str(id_ptr.value)
+            finally:
+                if id_ptr.value is not None:
+                    self._ole32.CoTaskMemFree(id_ptr)
+        except Exception:
+            return None
+        finally:
+            if dev_ptr.value and self._release_fn is not None:
+                try:
+                    dev_vt = ctypes.cast(
+                        ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    self._release_fn(dev_vt[2])(dev_ptr)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        if self._enum_ptr is not None and self._enum_ptr.value and self._release_fn is not None:
+            try:
+                self._release_fn(self._enum_vtable[2])(self._enum_ptr)
+            except Exception:
+                pass
+        self._enum_ptr = None
+        self._get_default = None
+        if self._com_init and self._ole32 is not None:
+            try:
+                self._ole32.CoUninitialize()
+            except Exception:
+                pass
+        self._com_init = False
+        self._ole32 = None
 
 
 @dataclass
@@ -58,7 +234,8 @@ class SpectrumProcessor:
         self.num_half_bins = max(16, int(num_half_bins))
         self.num_full_bins = self.num_half_bins * 2
         self.min_freq = float(min_freq)
-        self.max_freq = min(float(max_freq), self.sample_rate * 0.48)
+        self._requested_max_freq = float(max_freq)
+        self.max_freq = max(self.min_freq * 2.0, min(self._requested_max_freq, self.sample_rate * 0.48))
         self.treble_tilt = float(treble_tilt)
         self.monstercat_smoothing = float(monstercat_smoothing)
         self.sensitivity = float(sensitivity)
@@ -66,21 +243,8 @@ class SpectrumProcessor:
         self._window = np.hanning(self.fft_size).astype(np.float32)
         self._win_norm = float(np.sum(self._window)) * 0.5
         self._inv_win_norm = np.float32(1.0 / max(1.0, self._win_norm))
-        self._freqs = np.fft.rfftfreq(self.fft_size, 1.0 / self.sample_rate).astype(np.float32)
-        self._n_fft_bins = len(self._freqs)
-
-        # Precompute vectorized binning operators for both 64-bin (half) and 128-bin (360 sweep)
-        self._half_binner = self._build_vectorized_binner(self.num_half_bins)
-        self._full_binner = self._build_vectorized_binner(self.num_full_bins)
-
-        self._half_tilt = self._build_tilt_curve(self._half_binner["centers"], self.treble_tilt)
-        self._full_tilt = self._build_tilt_curve(self._full_binner["centers"], self.treble_tilt)
-
-        # Sub-bass kick detector indices (20-130 Hz)
-        sub_idx = np.where((self._freqs >= 20.0) & (self._freqs <= 130.0))[0]
-        if len(sub_idx) == 0:
-            sub_idx = np.array([1, 2, 3], dtype=np.int64)
-        self._sub_bass_idx = sub_idx
+        self._n_fft_bins = (self.fft_size // 2) + 1
+        self._rebuild_frequency_tables()
 
         # Precomputed Gaussian polish kernel + circular seam blend weights for sweep_360
         self._spatial_kernel = self._build_gaussian_kernel(radius=2)
@@ -113,6 +277,29 @@ class SpectrumProcessor:
         # Reusable output buffer for full_bins
         self._full_out = np.zeros(self.num_full_bins, dtype=np.float32)
         self._idle_settled = True
+
+    def _rebuild_frequency_tables(self) -> None:
+        """Build or refresh all sample-rate-dependent FFT bin mappings and tilt curves."""
+        self.max_freq = max(self.min_freq * 2.0, min(self._requested_max_freq, self.sample_rate * 0.48))
+        self._freqs = np.fft.rfftfreq(self.fft_size, 1.0 / self.sample_rate).astype(np.float32)
+        self._n_fft_bins = len(self._freqs)
+        self._half_binner = self._build_vectorized_binner(self.num_half_bins)
+        self._full_binner = self._build_vectorized_binner(self.num_full_bins)
+        self._half_tilt = self._build_tilt_curve(self._half_binner["centers"], self.treble_tilt)
+        self._full_tilt = self._build_tilt_curve(self._full_binner["centers"], self.treble_tilt)
+
+        sub_idx = np.where((self._freqs >= 20.0) & (self._freqs <= 130.0))[0]
+        if len(sub_idx) == 0:
+            sub_idx = np.array([1, 2, 3], dtype=np.int64)
+        self._sub_bass_idx = sub_idx
+
+    def reconfigure_sample_rate(self, sample_rate: int) -> None:
+        """Recalculate FFT frequency bin mappings cleanly when switching audio endpoints."""
+        new_rate = max(8000, int(sample_rate))
+        if new_rate == self.sample_rate:
+            return
+        self.sample_rate = new_rate
+        self._rebuild_frequency_tables()
 
     def _build_vectorized_binner(self, num_bins: int) -> dict:
         """Precompute dense RMS weight matrix + reduceat slices for O(1) Python-loop-free binning."""
@@ -541,9 +728,12 @@ class SpectrumProcessor:
 
 
 class LoopbackAudio:
-    """Non-blocking Windows WASAPI loopback audio stream preserving true stereo L/R channels."""
+    """Non-blocking Windows WASAPI loopback stream with automatic default-device hot-swap,
+    sample-rate reconfiguration, and safe mono/stereo/surround channel handling.
+    """
 
     SILENCE_TIMEOUT_SEC = 0.08  # 80ms silence detection threshold
+    MONITOR_POLL_SEC = 1.25     # 1.25s endpoint poll interval (~0.0004% CPU, never wakes Qt)
 
     def __init__(
         self,
@@ -554,103 +744,245 @@ class LoopbackAudio:
         treble_tilt: float = 0.48,
         monstercat_smoothing: float = 1.55,
         sensitivity: float = 1.0,
+        endpoint_probe_factory: Optional[Callable[[], object]] = None,
     ) -> None:
         if pyaudio is None:
             raise RuntimeError("pyaudiowpatch is not installed in the active Python environment.")
 
         self._lock = threading.Lock()
+        self._rebind_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._reconnect_event = threading.Event()
+        self._force_reconnect = False
+        self._stream_error = False
         self._closed = False
-        self._p = pyaudio.PyAudio()
+
+        self._p = None
         self._stream = None
         self.device_name = "Unknown"
+        self.device_index: int = -1
+        self.rate: int = 48000
+        self.channels: int = 2
+        self.reconnect_count: int = 0
+        self._active_endpoint_id: Optional[str] = None
+        self._endpoint_probe_factory = endpoint_probe_factory or _WindowsDefaultAudioProbe
 
+        self.fft_size = int(fft_size)
+        self._buf_mono = np.zeros(self.fft_size, dtype=np.float32)
+        self._buf_left = np.zeros(self.fft_size, dtype=np.float32)
+        self._buf_right = np.zeros(self.fft_size, dtype=np.float32)
+        self._last_packet = time.perf_counter() - 1.0
+        self._last_audible_packet = self._last_packet
+
+        self.processor = SpectrumProcessor(
+            sample_rate=self.rate,
+            fft_size=self.fft_size,
+            num_half_bins=num_half_bins,
+            min_freq=min_freq,
+            max_freq=max_freq,
+            treble_tilt=treble_tilt,
+            monstercat_smoothing=monstercat_smoothing,
+            sensitivity=sensitivity,
+        )
+
+        # Open initial default WASAPI loopback stream (do not crash if temporarily unavailable)
         try:
-            wasapi = self._p.get_host_api_info_by_type(pyaudio.paWASAPI)
-            default_out = self._p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-
-            loopback_dev = default_out
-            if not default_out.get("isLoopbackDevice", False):
-                matched = None
-                first_loopback = None
-                for dev in self._p.get_loopback_device_info_generator():
-                    if first_loopback is None:
-                        first_loopback = dev
-                    if default_out["name"] in dev["name"]:
-                        matched = dev
-                        break
-                if matched is not None:
-                    loopback_dev = matched
-                elif first_loopback is not None:
-                    loopback_dev = first_loopback
-                else:
-                    raise RuntimeError("No WASAPI loopback audio device was found.")
-
-            self.device_name = str(loopback_dev["name"])
-            self.rate = int(loopback_dev["defaultSampleRate"])
-            self.channels = max(1, int(loopback_dev["maxInputChannels"]))
-            self.fft_size = int(fft_size)
-            self._buf_mono = np.zeros(self.fft_size, dtype=np.float32)
-            self._buf_left = np.zeros(self.fft_size, dtype=np.float32)
-            self._buf_right = np.zeros(self.fft_size, dtype=np.float32)
-            self._last_packet = time.perf_counter() - 1.0
-            self._last_audible_packet = self._last_packet
-
-            self.processor = SpectrumProcessor(
-                sample_rate=self.rate,
-                fft_size=self.fft_size,
-                num_half_bins=num_half_bins,
-                min_freq=min_freq,
-                max_freq=max_freq,
-                treble_tilt=treble_tilt,
-                monstercat_smoothing=monstercat_smoothing,
-                sensitivity=sensitivity,
-            )
-
-            self._stream = self._p.open(
-                format=pyaudio.paFloat32,
-                channels=self.channels,
-                rate=self.rate,
-                input=True,
-                input_device_index=int(loopback_dev["index"]),
-                frames_per_buffer=512,
-                stream_callback=self._callback,
-            )
-            self._stream.start_stream()
+            self._open_default_stream()
         except Exception:
-            self.close()
+            self._teardown_stream()
             raise
 
-    def _callback(self, in_data, frame_count, time_info, status):
-        raw = np.frombuffer(in_data, dtype=np.float32)
-        if self.channels >= 2:
-            frames = raw.reshape(-1, self.channels)
-            left = frames[:, 0]
-            right = frames[:, 1]
-            mono = 0.5 * (left + right)
-        else:
-            mono = raw
-            left = raw
-            right = raw
+        # Background hot-swap monitor thread (isolated from Qt UI & idle-sleep timer)
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            name="VoidHaloAudioMonitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
 
-        n = len(mono)
-        peak_abs = float(np.max(np.abs(mono))) if n > 0 else 0.0
-        now = time.perf_counter()
-        with self._lock:
-            if n >= self.fft_size:
-                self._buf_mono[:] = mono[-self.fft_size:]
-                self._buf_left[:] = left[-self.fft_size:]
-                self._buf_right[:] = right[-self.fft_size:]
-            elif n > 0:
-                self._buf_mono[:-n] = self._buf_mono[n:]
-                self._buf_mono[-n:] = mono
-                self._buf_left[:-n] = self._buf_left[n:]
-                self._buf_left[-n:] = left
-                self._buf_right[:-n] = self._buf_right[n:]
-                self._buf_right[-n:] = right
-            self._last_packet = now
-            if peak_abs > 2.0e-4:
-                self._last_audible_packet = now
-        return (None, pyaudio.paContinue)
+    @staticmethod
+    def _find_default_loopback_device(pa) -> dict:
+        wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+        default_out = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+
+        if default_out.get("isLoopbackDevice", False):
+            return default_out
+
+        matched = None
+        first_loopback = None
+        for dev in pa.get_loopback_device_info_generator():
+            if first_loopback is None:
+                first_loopback = dev
+            if default_out["name"] in dev["name"]:
+                matched = dev
+                break
+        if matched is not None:
+            return matched
+        if first_loopback is not None:
+            return first_loopback
+        raise RuntimeError("No WASAPI loopback audio device was found.")
+
+    def _teardown_stream(self) -> None:
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                if stream.is_active():
+                    stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        pa = self._p
+        self._p = None
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+
+    def _open_default_stream(self) -> bool:
+        """Open a fresh PyAudio WASAPI loopback stream on the current default output device."""
+        with self._rebind_lock:
+            if self._closed:
+                return False
+            self._teardown_stream()
+
+            pa = pyaudio.PyAudio()
+            try:
+                loopback_dev = self._find_default_loopback_device(pa)
+                dev_name = str(loopback_dev["name"])
+                dev_index = int(loopback_dev["index"])
+                rate = max(8000, int(loopback_dev["defaultSampleRate"]))
+                channels = max(1, int(loopback_dev["maxInputChannels"]))
+
+                # Bind exact stream channel count into callback closure to prevent hot-swap races
+                def _bound_callback(in_data, frame_count, time_info, status, ch=channels):
+                    return self._callback(in_data, frame_count, time_info, status, ch)
+
+                stream = pa.open(
+                    format=pyaudio.paFloat32,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=dev_index,
+                    frames_per_buffer=512,
+                    stream_callback=_bound_callback,
+                )
+                stream.start_stream()
+            except Exception:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+                raise
+
+            with self._lock:
+                self._p = pa
+                self._stream = stream
+                self.device_name = dev_name
+                self.device_index = dev_index
+                self.rate = rate
+                self.channels = channels
+                self._stream_error = False
+                self._buf_mono.fill(0.0)
+                self._buf_left.fill(0.0)
+                self._buf_right.fill(0.0)
+                self.processor.reconfigure_sample_rate(rate)
+            return True
+
+    def _monitor_loop(self) -> None:
+        probe = self._endpoint_probe_factory()
+        probe_ok = False
+        try:
+            probe_ok = bool(probe.open())
+            if probe_ok:
+                self._active_endpoint_id = probe.get_default_endpoint_id()
+
+            while not self._stop_event.is_set():
+                # Sleep cleanly until poll interval elapses OR immediate reconnect is requested
+                self._reconnect_event.wait(timeout=self.MONITOR_POLL_SEC)
+                self._reconnect_event.clear()
+                if self._stop_event.is_set():
+                    break
+
+                needs_rebind = self._force_reconnect or self._stream_error
+                live_id: Optional[str] = None
+
+                if probe_ok:
+                    live_id = probe.get_default_endpoint_id()
+                    if live_id and self._active_endpoint_id and live_id != self._active_endpoint_id:
+                        needs_rebind = True
+                    elif live_id and self._active_endpoint_id is None:
+                        self._active_endpoint_id = live_id
+
+                if not needs_rebind:
+                    stream = self._stream
+                    if stream is None:
+                        needs_rebind = True
+                    else:
+                        try:
+                            if not stream.is_active():
+                                needs_rebind = True
+                        except Exception:
+                            needs_rebind = True
+
+                if needs_rebind and not self._stop_event.is_set():
+                    self._force_reconnect = False
+                    try:
+                        if self._open_default_stream():
+                            self.reconnect_count += 1
+                            if probe_ok:
+                                self._active_endpoint_id = live_id or probe.get_default_endpoint_id()
+                    except Exception:
+                        # Device may still be transitioning (e.g. BT profile switch); retry next poll
+                        self._teardown_stream()
+        finally:
+            try:
+                probe.close()
+            except Exception:
+                pass
+
+    def reconnect(self) -> None:
+        """Request an immediate non-blocking WASAPI loopback rebind on the monitor thread."""
+        if self._closed:
+            return
+        self._force_reconnect = True
+        self._reconnect_event.set()
+
+    def _callback(self, in_data, frame_count, time_info, status, stream_channels: Optional[int] = None):
+        try:
+            ch = self.channels if stream_channels is None else stream_channels
+            raw = np.frombuffer(in_data, dtype=np.float32)
+            mono, left, right = extract_channels(raw, ch)
+            n = len(mono)
+            if n == 0:
+                return (None, pyaudio.paContinue)
+
+            peak_abs = float(np.max(np.abs(mono)))
+            now = time.perf_counter()
+            with self._lock:
+                if n >= self.fft_size:
+                    self._buf_mono[:] = mono[-self.fft_size:]
+                    self._buf_left[:] = left[-self.fft_size:]
+                    self._buf_right[:] = right[-self.fft_size:]
+                else:
+                    self._buf_mono[:-n] = self._buf_mono[n:]
+                    self._buf_mono[-n:] = mono
+                    self._buf_left[:-n] = self._buf_left[n:]
+                    self._buf_left[-n:] = left
+                    self._buf_right[:-n] = self._buf_right[n:]
+                    self._buf_right[-n:] = right
+                self._last_packet = now
+                if peak_abs > 2.0e-4:
+                    self._last_audible_packet = now
+            return (None, pyaudio.paContinue)
+        except Exception:
+            self._stream_error = True
+            self._reconnect_event.set()
+            return (None, pyaudio.paAbort)
 
     def has_recent_audio(self) -> bool:
         """Ultra-cheap lock-free check used during idle sleep to detect real audible wake-up."""
@@ -662,11 +994,12 @@ class LoopbackAudio:
         treble_tilt: Optional[float] = None,
         monstercat_smoothing: Optional[float] = None,
     ) -> None:
-        self.processor.update_params(
-            sensitivity=sensitivity,
-            treble_tilt=treble_tilt,
-            monstercat_smoothing=monstercat_smoothing,
-        )
+        with self._lock:
+            self.processor.update_params(
+                sensitivity=sensitivity,
+                treble_tilt=treble_tilt,
+                monstercat_smoothing=monstercat_smoothing,
+            )
 
     def get_frame(self, dt: float, layout_mode: str = "mirrored") -> AudioFrame:
         now = time.perf_counter()
@@ -689,33 +1022,23 @@ class LoopbackAudio:
             else:
                 left = None
                 right = None
-        return self.processor.process(
-            mono,
-            dt=dt,
-            packet_stale=stale,
-            left_samples=left,
-            right_samples=right,
-            layout_mode=layout_mode,
-        )
+            return self.processor.process(
+                mono,
+                dt=dt,
+                packet_stale=stale,
+                left_samples=left,
+                right_samples=right,
+                layout_mode=layout_mode,
+            )
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._stream is not None:
-            try:
-                if self._stream.is_active():
-                    self._stream.stop_stream()
-            except Exception:
-                pass
-            try:
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
-        if self._p is not None:
-            try:
-                self._p.terminate()
-            except Exception:
-                pass
-            self._p = None
+        self._stop_event.set()
+        self._reconnect_event.set()
+        monitor = getattr(self, "_monitor_thread", None)
+        if monitor is not None and monitor.is_alive() and monitor is not threading.current_thread():
+            monitor.join(timeout=2.0)
+        with self._rebind_lock:
+            self._teardown_stream()

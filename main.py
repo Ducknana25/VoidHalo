@@ -295,6 +295,9 @@ class SyntheticAudioSource:
     def close(self) -> None:
         pass
 
+    def reconnect(self) -> None:
+        pass
+
 
 class DesktopVisualizerWidget(QWidget):
     """Frameless, translucent per-pixel-alpha desktop audio visualizer with idle sleep."""
@@ -766,6 +769,12 @@ class DesktopVisualizerWidget(QWidget):
         if file_path:
             self.set_icon_file(file_path)
 
+    def reconnect_audio_device(self) -> None:
+        self.audio.reconnect()
+        self.renderer.show_toast("Reconnecting Audio...")
+        self._wake_from_sleep()
+        self.repaint()
+
     def reload_config(self) -> None:
         prev_top = bool(self.config.get("always_on_top", True))
         self._scale_cache_timer.stop()
@@ -1019,6 +1028,10 @@ class DesktopVisualizerWidget(QWidget):
         act_clear.setEnabled(bool(self.config.get("icon_path")) or self.renderer.has_custom_icon())
         act_clear.triggered.connect(self.clear_icon_file)
         menu.addAction(act_clear)
+
+        act_reconnect = QAction("Reconnect Audio Device", menu)
+        act_reconnect.triggered.connect(self.reconnect_audio_device)
+        menu.addAction(act_reconnect)
 
         act_reload = QAction("Reload config.json  [R]", menu)
         act_reload.triggered.connect(self.reload_config)

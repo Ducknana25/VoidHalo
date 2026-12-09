@@ -1,0 +1,36 @@
+{
+  "window_size": 760,
+  "scale": 1.0,
+  "window_x": null,
+  "window_y": null,
+  "fps": 60,
+  "mode": "wave",
+  "layout_mode": "mirrored",
+  "theme": "cyan_mint",
+  "always_on_top": true,
+  "lock_position": false,
+  "transparent_center": false,
+  "sensitivity": 1.0,
+  "base_radius": 108,
+  "max_wave_height": 135,
+  "num_half_bins": 64,
+  "fft_size": 2048,
+  "min_freq": 35.0,
+  "max_freq": 14000.0,
+  "treble_tilt": 0.48,
+  "monstercat_smoothing": 1.55,
+  "shake_strength": 6.0,
+  "particle_count": 95,
+  "glow_intensity": 1.0,
+  "icon_path": "",
+  "palette": {
+    "core_obsidian": "#090B10",
+    "spectrum": [
+      "#005F73",
+      "#00B4D8",
+      "#00F0FF",
+      "#2EE6A6",
+      "#A8FFE0"
+    ]
+  }
+}

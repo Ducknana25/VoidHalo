@@ -1,0 +1,1151 @@
+"""VoidHalo — Borderless per-pixel-alpha Windows desktop circular audio visualizer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+from PySide6.QtCore import QPoint, QPointF, QTimer, Qt
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QWheelEvent,
+)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon, QWidget
+
+from audio import AudioFrame, LAYOUT_MODES, LoopbackAudio, SpectrumProcessor
+from renderer import (
+    CircularVisualizerRenderer,
+    THEMES,
+    THEME_ORDER,
+    clamp_scale,
+    make_tray_icon,
+)
+
+
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
+DEFAULT_ICO_PATH = APP_DIR / "voidhalo.ico"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+SINGLE_INSTANCE_KEY = "VoidHalo_SingleInstance"
+
+LAYOUT_LABELS = {
+    "mirrored": "Mirrored Symmetry",
+    "stereo_split": "Stereo Split (L/R)",
+    "sweep_360": "360° Circular Flow",
+    "orbit": "Rotating Vortex",
+    "oscilloscope": "Oscilloscope Ring",
+}
+
+SIZE_PRESETS = (
+    ("Small (0.75x)", 0.75),
+    ("Default (1.0x)", 1.0),
+    ("Large (1.4x)", 1.4),
+    ("XL (1.8x)", 1.8),
+)
+
+DEFAULT_CONFIG: dict = {
+    "window_size": 760,
+    "scale": 1.0,
+    "window_x": None,
+    "window_y": None,
+    "fps": 60,
+    "mode": "wave",
+    "layout_mode": "mirrored",
+    "theme": "cyan_mint",
+    "always_on_top": True,
+    "lock_position": False,
+    "transparent_center": False,
+    "sensitivity": 1.0,
+    "base_radius": 108,
+    "max_wave_height": 135,
+    "num_half_bins": 64,
+    "fft_size": 2048,
+    "min_freq": 35.0,
+    "max_freq": 14000.0,
+    "treble_tilt": 0.48,
+    "monstercat_smoothing": 1.55,
+    "shake_strength": 6.0,
+    "particle_count": 95,
+    "glow_intensity": 1.0,
+    "icon_path": "",
+    "palette": {
+        "core_obsidian": "#090B10",
+        "spectrum": ["#005F73", "#00B4D8", "#00F0FF", "#2EE6A6", "#A8FFE0"],
+    },
+}
+
+def build_menu_stylesheet(theme_name: str = "cyan_mint") -> str:
+    spec = THEMES.get(theme_name, THEMES["cyan_mint"])["spectrum"]
+    border_hex = spec[1]
+    peak_hex = spec[4]
+    return f"""
+QMenu {{
+    background-color: #090B10;
+    color: #E0FBFC;
+    border: 1px solid {border_hex};
+    border-radius: 8px;
+    padding: 6px;
+    font-family: "Segoe UI";
+    font-size: 9.5pt;
+}}
+QMenu::item {{
+    padding: 6px 22px 6px 14px;
+    border-radius: 5px;
+}}
+QMenu::item:selected {{
+    background-color: rgba(255, 255, 255, 26);
+    color: {peak_hex};
+}}
+QMenu::item:disabled {{
+    color: rgba(224, 251, 252, 85);
+}}
+QMenu::separator {{
+    height: 1px;
+    background: rgba(255, 255, 255, 36);
+    margin: 5px 8px;
+}}
+"""
+
+
+def _safe_err(msg: str) -> None:
+    if sys.stderr is not None:
+        try:
+            print(msg, file=sys.stderr)
+        except Exception:
+            pass
+
+
+def _safe_out(msg: str) -> None:
+    if sys.stdout is not None:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def load_config(path: Path) -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if path.is_file():
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                for key, val in loaded.items():
+                    if key == "palette" and isinstance(val, dict):
+                        cfg["palette"].update(val)
+                    else:
+                        cfg[key] = val
+        except Exception as exc:
+            _safe_err(f"[config] Failed to parse {path}: {exc}. Using defaults.")
+    else:
+        save_config(path, cfg)
+    return cfg
+
+
+def save_config(path: Path, cfg: dict) -> None:
+    try:
+        with path.open("w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+    except Exception as exc:
+        _safe_err(f"[config] Failed to save {path}: {exc}")
+
+
+class SingleInstanceGuard:
+    """Lightweight QLocalServer single-instance guard that wakes/focuses the live overlay."""
+
+    def __init__(self, key: str = SINGLE_INSTANCE_KEY) -> None:
+        self.key = key
+        self._server: Optional[QLocalServer] = None
+
+    def try_notify_existing(self) -> bool:
+        """Return True if another instance is already running and was signaled to raise."""
+        sock = QLocalSocket()
+        sock.connectToServer(self.key)
+        if sock.waitForConnected(180):
+            sock.write(b"RAISE\n")
+            sock.flush()
+            sock.waitForBytesWritten(180)
+            sock.disconnectFromServer()
+            return True
+        return False
+
+    def listen(self, on_raise_callback) -> bool:
+        QLocalServer.removeServer(self.key)
+        server = QLocalServer()
+        if not server.listen(self.key):
+            return False
+
+        def _handle_conn() -> None:
+            while server.hasPendingConnections():
+                conn = server.nextPendingConnection()
+                if conn is None:
+                    continue
+                conn.waitForReadyRead(100)
+                conn.readAll()
+                conn.disconnectFromServer()
+                conn.deleteLater()
+                on_raise_callback()
+
+        server.newConnection.connect(_handle_conn)
+        self._server = server
+        return True
+
+    def close(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.close()
+            except Exception:
+                pass
+            self._server = None
+        try:
+            QLocalServer.removeServer(self.key)
+        except Exception:
+            pass
+
+
+class SyntheticAudioSource:
+    """True stereo-panned EDM beat + synth generator used for `--demo` and `--benchmark`."""
+
+    def __init__(self, config: dict, silent: bool = False) -> None:
+        self.rate = 48000
+        self.fft_size = int(config.get("fft_size", 2048))
+        self.device_name = "Synthetic Silent Source" if silent else "Synthetic Stereo Demo"
+        self._silent = silent
+        self._t = 0.0
+        self._rng = np.random.default_rng(7)
+        self.processor = SpectrumProcessor(
+            sample_rate=self.rate,
+            fft_size=self.fft_size,
+            num_half_bins=int(config.get("num_half_bins", 64)),
+            min_freq=float(config.get("min_freq", 35.0)),
+            max_freq=float(config.get("max_freq", 14000.0)),
+            treble_tilt=float(config.get("treble_tilt", 0.48)),
+            monstercat_smoothing=float(config.get("monstercat_smoothing", 1.55)),
+            sensitivity=float(config.get("sensitivity", 1.0)),
+        )
+
+    def has_recent_audio(self) -> bool:
+        return not self._silent
+
+    def update_params(
+        self,
+        sensitivity: Optional[float] = None,
+        treble_tilt: Optional[float] = None,
+        monstercat_smoothing: Optional[float] = None,
+    ) -> None:
+        self.processor.update_params(
+            sensitivity=sensitivity,
+            treble_tilt=treble_tilt,
+            monstercat_smoothing=monstercat_smoothing,
+        )
+
+    def get_frame(self, dt: float, layout_mode: str = "mirrored") -> AudioFrame:
+        self._t += dt
+        if self._silent:
+            zeros = np.zeros(self.fft_size, dtype=np.float32)
+            return self.processor.process(zeros, dt=dt, packet_stale=True, layout_mode=layout_mode)
+
+        t_arr = self._t + np.arange(self.fft_size, dtype=np.float32) / self.rate
+        beat_phase = (self._t * 2.15) % 1.0  # ~129 BPM
+        kick_env = math.exp(-beat_phase * 9.5)
+        snare_phase = ((self._t * 2.15) + 0.5) % 1.0
+        snare_env = math.exp(-snare_phase * 14.0)
+
+        # Centered sub-bass kick + smoothly panned stereo synths & hi-hats
+        pan = 0.5 + 0.5 * math.sin(self._t * 1.4)  # sweeps L <-> R
+        l_gain = math.sqrt(1.0 - pan * 0.85)
+        r_gain = math.sqrt(0.15 + pan * 0.85)
+
+        kick = 0.62 * kick_env * np.sin(math.tau * (58.0 + 42.0 * kick_env) * t_arr)
+        synth_l = 0.26 * np.sin(math.tau * 440.0 * t_arr) + 0.18 * np.sin(math.tau * 1760.0 * t_arr)
+        synth_r = 0.24 * np.sin(math.tau * 660.0 * t_arr) + 0.16 * np.sin(math.tau * 4200.0 * t_arr)
+        air = 0.12 * snare_env * self._rng.standard_normal(self.fft_size)
+
+        left = (kick + l_gain * synth_l + 0.8 * air).astype(np.float32)
+        right = (kick + r_gain * synth_r + 1.1 * air).astype(np.float32)
+        mono = (0.5 * (left + right)).astype(np.float32)
+
+        return self.processor.process(
+            mono,
+            dt=dt,
+            packet_stale=False,
+            left_samples=left,
+            right_samples=right,
+            layout_mode=layout_mode,
+        )
+
+    def close(self) -> None:
+        pass
+
+
+class DesktopVisualizerWidget(QWidget):
+    """Frameless, translucent per-pixel-alpha desktop audio visualizer with idle sleep."""
+
+    IDLE_POLL_MS = 180  # ~5.5 Hz coarse wake poll when silent & settled (~0% CPU)
+
+    def __init__(
+        self,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        demo_mode: bool = False,
+        silent_demo: bool = False,
+        benchmark_seconds: float = 0.0,
+        override_layout: Optional[str] = None,
+        override_mode: Optional[str] = None,
+        override_fps: Optional[int] = None,
+        override_scale: Optional[float] = None,
+        override_halo: Optional[bool] = None,
+        override_theme: Optional[str] = None,
+        enable_tray: bool = True,
+    ) -> None:
+        super().__init__()
+        self.config_path = config_path
+        self.config = load_config(config_path)
+        self.config["scale"] = clamp_scale(
+            override_scale if override_scale is not None else self.config.get("scale", 1.0)
+        )
+        if override_halo is not None:
+            self.config["transparent_center"] = bool(override_halo)
+        if override_theme and override_theme in THEMES:
+            self.config["theme"] = override_theme
+        if override_layout and override_layout in LAYOUT_MODES:
+            self.config["layout_mode"] = override_layout
+        if override_mode in ("wave", "bars"):
+            self.config["mode"] = override_mode
+        if override_fps in (30, 60):
+            self.config["fps"] = override_fps
+
+        self._demo_mode = demo_mode or silent_demo
+        self._benchmark_seconds = max(0.0, float(benchmark_seconds))
+        self._closed = False
+        self._sleeping = False
+
+        # Drag state
+        self._dragging = False
+        self._drag_offset = QPoint(0, 0)
+
+        # Frame & benchmark counters
+        self._last_tick = time.perf_counter()
+        self._start_time: Optional[float] = None
+        self._frame_count = 0
+        self._paint_ms_total = 0.0
+        self._cpu_start = time.process_time()
+
+        n_half = int(self.config["num_half_bins"])
+        self._last_frame = AudioFrame(
+            half_bins=np.zeros(n_half, dtype=np.float32),
+            full_bins=np.zeros(n_half * 2, dtype=np.float32),
+            left_bins=np.zeros(n_half, dtype=np.float32),
+            right_bins=np.zeros(n_half, dtype=np.float32),
+            waveform=np.zeros(SpectrumProcessor.WAVEFORM_POINTS, dtype=np.float32),
+            bass_energy=0.0,
+            kick_hit=0.0,
+            overall_energy=0.0,
+            is_silent=True,
+            is_settled=True,
+        )
+
+        # Window setup: borderless + true per-pixel alpha transparency
+        self.setWindowTitle("VoidHalo")
+        if DEFAULT_ICO_PATH.is_file():
+            self.setWindowIcon(QIcon(str(DEFAULT_ICO_PATH)))
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAcceptDrops(True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self._apply_window_flags(bool(self.config.get("always_on_top", True)), initial=True)
+
+        # Renderer (initialized first so scaled window size guarantees zero bloom clipping)
+        self.renderer = CircularVisualizerRenderer(self.config)
+        size = self.renderer.window_size
+        self.resize(size, size)
+        self._restore_or_center_window()
+        self._anchor_cx: float = self.x() + self.width() * 0.5
+        self._anchor_cy: float = self.y() + self.height() * 0.5
+
+        # Audio engine
+        if self._demo_mode:
+            self.audio = SyntheticAudioSource(self.config, silent=silent_demo)
+        else:
+            self.audio = LoopbackAudio(
+                fft_size=int(self.config.get("fft_size", 2048)),
+                num_half_bins=n_half,
+                min_freq=float(self.config.get("min_freq", 35.0)),
+                max_freq=float(self.config.get("max_freq", 14000.0)),
+                treble_tilt=float(self.config.get("treble_tilt", 0.48)),
+                monstercat_smoothing=float(self.config.get("monstercat_smoothing", 1.55)),
+                sensitivity=float(self.config.get("sensitivity", 1.0)),
+            )
+
+        # Debounced timers for smooth scrolling (prevent pixmap thrash & disk spam)
+        self._scale_cache_timer = QTimer(self)
+        self._scale_cache_timer.setSingleShot(True)
+        self._scale_cache_timer.setInterval(150)
+        self._scale_cache_timer.timeout.connect(self._on_scale_cache_rebuild)
+
+        self._scale_save_timer = QTimer(self)
+        self._scale_save_timer.setSingleShot(True)
+        self._scale_save_timer.setInterval(500)
+        self._scale_save_timer.timeout.connect(self._flush_scale_save)
+
+        # Frame timer (dynamically throttled to coarse 180ms poll during idle sleep)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+        self._apply_active_timer()
+        self._timer.start()
+
+        # System Tray icon for zero-terminal control
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._tray_menu: Optional[QMenu] = None
+        self._tray_act_toggle_vis: Optional[QAction] = None
+        self._tray_act_eco: Optional[QAction] = None
+        if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
+            self._init_system_tray()
+
+    def _init_system_tray(self) -> None:
+        tray = QSystemTrayIcon(make_tray_icon(self.renderer.theme_name), self)
+        tray.setToolTip(f"VoidHalo — {THEMES.get(self.renderer.theme_name, THEMES['cyan_mint'])['label']}")
+
+        menu = QMenu()
+        menu.setStyleSheet(build_menu_stylesheet(self.renderer.theme_name))
+
+        act_vis = QAction("Hide VoidHalo", menu)
+        act_vis.triggered.connect(self.toggle_visibility)
+        menu.addAction(act_vis)
+
+        act_theme = QAction("Cycle Theme  [C]", menu)
+        act_theme.triggered.connect(self.cycle_theme)
+        menu.addAction(act_theme)
+
+        act_eco = QAction("30 FPS Eco Mode", menu)
+        act_eco.setCheckable(True)
+        act_eco.setChecked(int(self.config.get("fps", 60)) <= 35)
+        act_eco.triggered.connect(self.toggle_eco_fps)
+        menu.addAction(act_eco)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Quit VoidHalo", menu)
+        act_quit.triggered.connect(self.close)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+
+        self._tray = tray
+        self._tray_menu = menu
+        self._tray_act_toggle_vis = act_vis
+        self._tray_act_eco = act_eco
+
+    def _sync_tray_state(self) -> None:
+        if self._tray is None:
+            return
+        label = THEMES.get(self.renderer.theme_name, THEMES["cyan_mint"])["label"]
+        self._tray.setIcon(make_tray_icon(self.renderer.theme_name))
+        self._tray.setToolTip(f"VoidHalo — {label}")
+        if self._tray_menu is not None:
+            self._tray_menu.setStyleSheet(build_menu_stylesheet(self.renderer.theme_name))
+        if self._tray_act_toggle_vis is not None:
+            self._tray_act_toggle_vis.setText("Hide VoidHalo" if self.isVisible() else "Show VoidHalo")
+        if self._tray_act_eco is not None:
+            self._tray_act_eco.setChecked(int(self.config.get("fps", 60)) <= 35)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.raise_and_focus()
+
+    def raise_and_focus(self) -> None:
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self._wake_from_sleep()
+        self.update()
+        self._sync_tray_state()
+
+    def toggle_visibility(self) -> None:
+        if self.isVisible():
+            self.hide()
+            self._enter_idle_sleep()
+        else:
+            self.raise_and_focus()
+        self._sync_tray_state()
+
+    def _apply_window_flags(self, always_on_top: bool, initial: bool = False) -> None:
+        flags = Qt.WindowType.FramelessWindowHint
+        if always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        pos = self.pos()
+        self.setWindowFlags(flags)
+        if not initial:
+            self.move(pos)
+            self.show()
+            self.activateWindow()
+
+    def _restore_or_center_window(self) -> None:
+        wx = self.config.get("window_x")
+        wy = self.config.get("window_y")
+        if isinstance(wx, (int, float)) and isinstance(wy, (int, float)):
+            self.move(int(wx), int(wy))
+            return
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geom = screen.availableGeometry()
+            x = geom.x() + (geom.width() - self.width()) // 2
+            y = geom.y() + (geom.height() - self.height()) // 2
+            self.move(x, y)
+
+    def _apply_active_timer(self) -> None:
+        fps = max(24, min(144, int(self.config.get("fps", 60))))
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(max(6, int(round(1000.0 / fps))))
+        self._sleeping = False
+
+    def _enter_idle_sleep(self) -> None:
+        if self._sleeping:
+            return
+        self._sleeping = True
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._timer.setInterval(self.IDLE_POLL_MS)
+
+    def _wake_from_sleep(self) -> None:
+        if not self._sleeping:
+            return
+        self._last_tick = time.perf_counter()
+        self._apply_active_timer()
+        self.update()
+
+    def _is_point_on_disc(self, pt: QPointF) -> bool:
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        dx = pt.x() - cx
+        dy = pt.y() - cy
+        hit_r = self.renderer.current_radius + 14.0 * self.renderer.scale
+        return (dx * dx + dy * dy) <= (hit_r * hit_r)
+
+    def _on_scale_cache_rebuild(self) -> None:
+        self.renderer.rebuild_scale_caches()
+        self.update()
+
+    def _flush_scale_save(self) -> None:
+        self._scale_save_timer.stop()
+        save_config(self.config_path, self.config)
+
+    def set_scale(
+        self,
+        new_scale: float,
+        immediate_cache: bool = False,
+        immediate_save: bool = False,
+    ) -> None:
+        """Resize widget symmetrically around its fixed screen center anchor."""
+        clamped = clamp_scale(new_scale)
+        self.config["scale"] = clamped
+        new_size = self.renderer.set_scale(clamped, rebuild_caches=immediate_cache)
+
+        new_x = int(round(self._anchor_cx - new_size * 0.5))
+        new_y = int(round(self._anchor_cy - new_size * 0.5))
+        self.setGeometry(new_x, new_y, new_size, new_size)
+        self.config["window_x"] = new_x
+        self.config["window_y"] = new_y
+
+        self.renderer.show_toast(f"Size: {clamped:.2f}x")
+        if immediate_cache:
+            self._scale_cache_timer.stop()
+        else:
+            self._scale_cache_timer.start()
+
+        if immediate_save:
+            self._flush_scale_save()
+        else:
+            self._scale_save_timer.start()
+
+        self._wake_from_sleep()
+        self.update()
+
+    def _finish_benchmark_if_due(self, now: float) -> bool:
+        if self._benchmark_seconds > 0.0 and self._start_time is not None and (now - self._start_time) >= self._benchmark_seconds:
+            elapsed = max(1e-6, now - self._start_time)
+            cpu_used = max(0.0, time.process_time() - self._cpu_start)
+            n_cores = max(1, os.cpu_count() or 1)
+            cpu_pct_total = (cpu_used / elapsed) * 100.0 / n_cores
+            avg_fps = self._frame_count / elapsed
+            avg_paint = self._paint_ms_total / max(1, self._frame_count)
+            _safe_out(
+                f"[benchmark] mode={self.renderer.mode} layout={self.renderer.layout_mode} "
+                f"theme={self.renderer.theme_name} fps_cap={self.config.get('fps')} "
+                f"sleeping={self._sleeping} frames={self._frame_count} elapsed={elapsed:.2f}s "
+                f"fps={avg_fps:.1f} avg_paint_ms={avg_paint:.2f} cpu_pct={cpu_pct_total:.2f}% "
+                f"device={self.audio.device_name}"
+            )
+            self.close()
+            return True
+        return False
+
+    def _on_tick(self) -> None:
+        now = time.perf_counter()
+        if self._start_time is None:
+            self._start_time = now
+            self._cpu_start = time.process_time()
+            dt = 1.0 / max(24.0, float(self.config.get("fps", 60)))
+        else:
+            dt = now - self._last_tick
+        self._last_tick = now
+
+        # Idle sleep fast-path: skip FFT + particle math + QPainter completely (~0% CPU)
+        if not self.isVisible():
+            self._enter_idle_sleep()
+            self._finish_benchmark_if_due(now)
+            return
+
+        if self._sleeping:
+            if self.audio.has_recent_audio() or not self.renderer.is_idle_ready():
+                self._wake_from_sleep()
+            else:
+                self._finish_benchmark_if_due(now)
+                return
+
+        self._last_frame = self.audio.get_frame(dt, layout_mode=self.renderer.layout_mode)
+        self.renderer.update(self._last_frame, dt)
+        self.update()
+
+        if self._last_frame.is_settled and self.renderer.is_idle_ready() and not self._dragging:
+            self._enter_idle_sleep()
+
+        self._finish_benchmark_if_due(now)
+
+    def paintEvent(self, event) -> None:
+        t0 = time.perf_counter()
+        painter = QPainter(self)
+        self.renderer.render(painter, self.width(), self.height(), self._last_frame)
+        painter.end()
+        self._paint_ms_total += (time.perf_counter() - t0) * 1000.0
+        self._frame_count += 1
+
+    # --- Controls & Actions ---
+
+    def toggle_mode(self) -> None:
+        new_mode = "bars" if self.renderer.mode == "wave" else "wave"
+        self.config["mode"] = new_mode
+        self.renderer.mode = new_mode
+        label = "Style: Filled Wave" if new_mode == "wave" else "Style: Gradient Bars"
+        self.renderer.show_toast(label)
+        self._wake_from_sleep()
+        self.update()
+        save_config(self.config_path, self.config)
+
+    def set_layout_mode(self, layout: str) -> None:
+        if layout not in LAYOUT_MODES:
+            return
+        self.config["layout_mode"] = layout
+        self.renderer.layout_mode = layout
+        self.renderer.show_toast(f"Layout: {LAYOUT_LABELS.get(layout, layout)}")
+        self._wake_from_sleep()
+        self.update()
+        save_config(self.config_path, self.config)
+
+    def cycle_layout_mode(self) -> None:
+        cur = self.renderer.layout_mode
+        idx = LAYOUT_MODES.index(cur) if cur in LAYOUT_MODES else 0
+        self.set_layout_mode(LAYOUT_MODES[(idx + 1) % len(LAYOUT_MODES)])
+
+    def set_theme(self, theme_name: str) -> None:
+        key = str(theme_name).lower()
+        if key not in THEMES:
+            return
+        if not self.renderer.set_theme(key):
+            return
+        self.config["theme"] = key
+        self.config.setdefault("palette", {})["spectrum"] = list(THEMES[key]["spectrum"])
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast(f"Theme: {THEMES[key]['label']}")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        self.repaint()
+
+    def cycle_theme(self) -> None:
+        cur = self.renderer.theme_name
+        idx = THEME_ORDER.index(cur) if cur in THEME_ORDER else 0
+        self.set_theme(THEME_ORDER[(idx + 1) % len(THEME_ORDER)])
+
+    def toggle_eco_fps(self) -> None:
+        cur_fps = int(self.config.get("fps", 60))
+        new_fps = 30 if cur_fps > 35 else 60
+        self.config["fps"] = new_fps
+        if not self._sleeping:
+            self._apply_active_timer()
+        self.renderer.show_toast("30 FPS Eco Mode" if new_fps == 30 else "60 FPS Smooth Mode")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        self.update()
+        save_config(self.config_path, self.config)
+
+    def toggle_always_on_top(self) -> None:
+        new_val = not bool(self.config.get("always_on_top", True))
+        self.config["always_on_top"] = new_val
+        self._apply_window_flags(new_val)
+        self.renderer.show_toast("Always on Top: ON" if new_val else "Always on Top: OFF")
+        self._wake_from_sleep()
+        save_config(self.config_path, self.config)
+
+    def toggle_lock_position(self) -> None:
+        new_val = not bool(self.config.get("lock_position", False))
+        self.config["lock_position"] = new_val
+        if new_val:
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.renderer.show_toast("Position Locked" if new_val else "Position Unlocked")
+        self._wake_from_sleep()
+        self.repaint()
+        save_config(self.config_path, self.config)
+
+    def toggle_transparent_center(self) -> None:
+        new_val = not bool(self.config.get("transparent_center", False))
+        self.config["transparent_center"] = new_val
+        self.renderer.set_transparent_center(new_val)
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast("Center: Transparent Halo" if new_val else "Center: Obsidian Disc")
+        self._wake_from_sleep()
+        self.repaint()
+
+    def adjust_sensitivity(self, delta: float) -> None:
+        cur = float(self.config.get("sensitivity", 1.0))
+        new_val = round(max(0.2, min(3.5, cur + delta)), 2)
+        self.config["sensitivity"] = new_val
+        self.audio.update_params(sensitivity=new_val)
+        self.renderer.show_toast(f"Sensitivity: {new_val:.2f}x")
+        self._wake_from_sleep()
+        save_config(self.config_path, self.config)
+
+    def set_icon_file(self, path: str) -> None:
+        if path and self.renderer.set_icon(path):
+            self.config["icon_path"] = path
+            save_config(self.config_path, self.config)
+            self.renderer.show_toast(f"Icon: {Path(path).name}")
+        else:
+            self.renderer.show_toast("Invalid image file")
+        self._wake_from_sleep()
+        self.update()
+
+    def clear_icon_file(self) -> None:
+        self.renderer.clear_icon()
+        self.config["icon_path"] = ""
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast("Icon Cleared")
+        self._wake_from_sleep()
+        self.repaint()
+
+    def choose_icon_dialog(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Center Disc Icon",
+            str(APP_DIR),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if file_path:
+            self.set_icon_file(file_path)
+
+    def reload_config(self) -> None:
+        prev_top = bool(self.config.get("always_on_top", True))
+        self._scale_cache_timer.stop()
+        self._scale_save_timer.stop()
+        self.config = load_config(self.config_path)
+        self.config["scale"] = clamp_scale(self.config.get("scale", 1.0))
+
+        self.audio.update_params(
+            sensitivity=float(self.config.get("sensitivity", 1.0)),
+            treble_tilt=float(self.config.get("treble_tilt", 0.48)),
+            monstercat_smoothing=float(self.config.get("monstercat_smoothing", 1.55)),
+        )
+        self.renderer.apply_config(self.config)
+
+        new_size = self.renderer.window_size
+        if new_size != self.width():
+            new_x = int(round(self._anchor_cx - new_size * 0.5))
+            new_y = int(round(self._anchor_cy - new_size * 0.5))
+            self.setGeometry(new_x, new_y, new_size, new_size)
+
+        new_top = bool(self.config.get("always_on_top", True))
+        if new_top != prev_top:
+            self._apply_window_flags(new_top)
+
+        self._apply_active_timer()
+        self._sync_tray_state()
+        self.renderer.show_toast("Config Reloaded")
+        self.update()
+
+    # --- Input Events ---
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_M:
+            self.toggle_mode()
+        elif key == Qt.Key.Key_L:
+            self.cycle_layout_mode()
+        elif key == Qt.Key.Key_C:
+            self.cycle_theme()
+        elif key == Qt.Key.Key_H:
+            self.toggle_transparent_center()
+        elif key == Qt.Key.Key_T:
+            self.toggle_always_on_top()
+        elif key == Qt.Key.Key_Up:
+            self.adjust_sensitivity(+0.1)
+        elif key == Qt.Key.Key_Down:
+            self.adjust_sensitivity(-0.1)
+        elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.set_scale(self.renderer.scale + 0.10, immediate_cache=False, immediate_save=False)
+        elif key == Qt.Key.Key_Minus:
+            self.set_scale(self.renderer.scale - 0.10, immediate_cache=False, immediate_save=False)
+        elif key == Qt.Key.Key_0:
+            self.set_scale(1.0, immediate_cache=True, immediate_save=True)
+        elif key == Qt.Key.Key_R:
+            self.reload_config()
+        elif key == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        steps = int(round(delta / 120.0)) if abs(delta) >= 120 else (1 if delta > 0 else -1)
+        self.set_scale(self.renderer.scale + steps * 0.05, immediate_cache=False, immediate_save=False)
+        event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not bool(self.config.get("lock_position", False)) and self._is_point_on_disc(event.position()):
+                self._dragging = True
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._open_context_menu(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        if not bool(self.config.get("lock_position", False)) and self._is_point_on_disc(event.position()):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.setCursor(
+                Qt.CursorShape.OpenHandCursor
+                if self._is_point_on_disc(event.position())
+                else Qt.CursorShape.ArrowCursor
+            )
+            self.config["window_x"] = self.x()
+            self.config["window_y"] = self.y()
+            self._anchor_cx = self.x() + self.width() * 0.5
+            self._anchor_cy = self.y() + self.height() * 0.5
+            save_config(self.config_path, self.config)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _extract_dropped_image(self, urls) -> Optional[str]:
+        for url in urls:
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if Path(local).suffix.lower() in IMAGE_EXTENSIONS and os.path.isfile(local):
+                    return local
+        return None
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime.hasUrls() and self._extract_dropped_image(mime.urls()) is not None:
+            self.renderer.set_drop_hover(True)
+            self._wake_from_sleep()
+            self.update()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self.renderer.set_drop_hover(False)
+        self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.renderer.set_drop_hover(False)
+        mime = event.mimeData()
+        if mime.hasUrls():
+            img = self._extract_dropped_image(mime.urls())
+            if img is not None:
+                self.set_icon_file(img)
+                event.acceptProposedAction()
+                return
+        self.update()
+        event.ignore()
+
+    def _open_context_menu(self, global_pos: QPoint) -> None:
+        stylesheet = build_menu_stylesheet(self.renderer.theme_name)
+        menu = QMenu(self)
+        menu.setStyleSheet(stylesheet)
+
+        mode_label = (
+            "Switch to Gradient Bars  [M]"
+            if self.renderer.mode == "wave"
+            else "Switch to Filled Wave  [M]"
+        )
+        act_mode = QAction(mode_label, menu)
+        act_mode.triggered.connect(self.toggle_mode)
+        menu.addAction(act_mode)
+
+        # Layout Mode submenu (all 5 modes)
+        layout_menu = QMenu("Layout Mode  [L]", menu)
+        layout_menu.setStyleSheet(stylesheet)
+        layout_group = QActionGroup(layout_menu)
+        layout_group.setExclusive(True)
+        for key in LAYOUT_MODES:
+            act = QAction(LAYOUT_LABELS[key], layout_menu)
+            act.setCheckable(True)
+            act.setChecked(self.renderer.layout_mode == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_layout_mode(k))
+            layout_group.addAction(act)
+            layout_menu.addAction(act)
+        menu.addMenu(layout_menu)
+
+        # Theme presets submenu (6 curated neon palettes)
+        theme_menu = QMenu("Theme  [C]", menu)
+        theme_menu.setStyleSheet(stylesheet)
+        theme_group = QActionGroup(theme_menu)
+        theme_group.setExclusive(True)
+        for key in THEME_ORDER:
+            act = QAction(THEMES[key]["label"], theme_menu)
+            act.setCheckable(True)
+            act.setChecked(self.renderer.theme_name == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_theme(k))
+            theme_group.addAction(act)
+            theme_menu.addAction(act)
+        menu.addMenu(theme_menu)
+
+        # Size presets submenu (live center-anchored scale)
+        size_menu = QMenu(f"Size ({self.renderer.scale:.2f}x)  [Wheel / +/-]", menu)
+        size_menu.setStyleSheet(stylesheet)
+        size_group = QActionGroup(size_menu)
+        size_group.setExclusive(True)
+        for label, preset in SIZE_PRESETS:
+            act = QAction(label, size_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(self.renderer.scale - preset) < 0.015)
+            act.triggered.connect(
+                lambda checked=False, val=preset: self.set_scale(val, immediate_cache=True, immediate_save=True)
+            )
+            size_group.addAction(act)
+            size_menu.addAction(act)
+        menu.addMenu(size_menu)
+
+        menu.addSeparator()
+
+        act_eco = QAction("30 FPS Eco Mode", menu)
+        act_eco.setCheckable(True)
+        act_eco.setChecked(int(self.config.get("fps", 60)) <= 35)
+        act_eco.triggered.connect(self.toggle_eco_fps)
+        menu.addAction(act_eco)
+
+        act_top = QAction("Always on Top  [T]", menu)
+        act_top.setCheckable(True)
+        act_top.setChecked(bool(self.config.get("always_on_top", True)))
+        act_top.triggered.connect(self.toggle_always_on_top)
+        menu.addAction(act_top)
+
+        act_lock = QAction("Lock Position", menu)
+        act_lock.setCheckable(True)
+        act_lock.setChecked(bool(self.config.get("lock_position", False)))
+        act_lock.triggered.connect(self.toggle_lock_position)
+        menu.addAction(act_lock)
+
+        menu.addSeparator()
+
+        sens_val = float(self.config.get("sensitivity", 1.0))
+        act_up = QAction(f"Sensitivity +0.1 ({sens_val:.2f}x)  [Up]", menu)
+        act_up.triggered.connect(lambda: self.adjust_sensitivity(+0.1))
+        menu.addAction(act_up)
+
+        act_down = QAction("Sensitivity -0.1  [Down]", menu)
+        act_down.triggered.connect(lambda: self.adjust_sensitivity(-0.1))
+        menu.addAction(act_down)
+
+        menu.addSeparator()
+
+        act_halo = QAction("Transparent Center (Halo)  [H]", menu)
+        act_halo.setCheckable(True)
+        act_halo.setChecked(bool(self.config.get("transparent_center", False)))
+        act_halo.triggered.connect(self.toggle_transparent_center)
+        menu.addAction(act_halo)
+
+        act_icon = QAction("Choose Center Icon...", menu)
+        act_icon.triggered.connect(self.choose_icon_dialog)
+        menu.addAction(act_icon)
+
+        act_clear = QAction("Clear Center Icon", menu)
+        act_clear.setEnabled(bool(self.config.get("icon_path")) or self.renderer.has_custom_icon())
+        act_clear.triggered.connect(self.clear_icon_file)
+        menu.addAction(act_clear)
+
+        act_reload = QAction("Reload config.json  [R]", menu)
+        act_reload.triggered.connect(self.reload_config)
+        menu.addAction(act_reload)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Quit  [Esc]", menu)
+        act_quit.triggered.connect(self.close)
+        menu.addAction(act_quit)
+
+        menu.exec(global_pos)
+
+    # --- Clean Teardown ---
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._scale_cache_timer.stop()
+            if self._scale_save_timer.isActive():
+                self._flush_scale_save()
+        except Exception:
+            pass
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+        try:
+            self.audio.close()
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:
+        self.shutdown()
+        super().closeEvent(event)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="VoidHalo — Real-Time Circular Desktop Audio Visualizer")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json")
+    parser.add_argument("--demo", action="store_true", help="Run with synthetic stereo EDM signal")
+    parser.add_argument("--silent-demo", action="store_true", help="Run with silent synthetic source to test idle sleep")
+    parser.add_argument("--layout", choices=LAYOUT_MODES, default=None, help="Override layout_mode for this run")
+    parser.add_argument("--mode", choices=("wave", "bars"), default=None, help="Override visual mode for this run")
+    parser.add_argument("--fps", type=int, choices=(30, 60), default=None, help="Override FPS cap for this run")
+    parser.add_argument("--scale", type=float, default=None, help="Override scale (0.5..2.5) for this run")
+    parser.add_argument("--halo", action="store_true", default=None, help="Enable transparent hollow halo mode for this run")
+    parser.add_argument("--theme", choices=THEME_ORDER, default=None, help="Override theme preset for this run")
+    parser.add_argument("--allow-multiple", action="store_true", help="Bypass single-instance guard (for tests/benchmarks)")
+    parser.add_argument("--instance-key", type=str, default=SINGLE_INSTANCE_KEY, help="Custom single-instance IPC key")
+    parser.add_argument("--benchmark", type=float, default=0.0, help="Run for N seconds, print FPS/CPU metrics, then exit")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    # Guard against pythonw.exe where stdout/stderr handles are None
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setApplicationName("VoidHalo")
+    app.setQuitOnLastWindowClosed(False)
+
+    use_guard = (args.benchmark <= 0.0) and (not args.allow_multiple)
+    guard = SingleInstanceGuard(args.instance_key) if use_guard else None
+    if guard is not None and guard.try_notify_existing():
+        return 0
+
+    widget = DesktopVisualizerWidget(
+        config_path=args.config,
+        demo_mode=args.demo,
+        silent_demo=args.silent_demo,
+        benchmark_seconds=args.benchmark,
+        override_layout=args.layout,
+        override_mode=args.mode,
+        override_fps=args.fps,
+        override_scale=args.scale,
+        override_halo=args.halo,
+        override_theme=args.theme,
+        enable_tray=(args.benchmark <= 0.0),
+    )
+
+    if guard is not None:
+        guard.listen(widget.raise_and_focus)
+
+    def _cleanup() -> None:
+        widget.shutdown()
+        if guard is not None:
+            guard.close()
+
+    app.aboutToQuit.connect(_cleanup)
+
+    # Quit event loop cleanly when widget itself is closed (Esc / Quit)
+    orig_close = widget.closeEvent
+
+    def _close_and_quit(ev) -> None:
+        orig_close(ev)
+        app.quit()
+
+    widget.closeEvent = _close_and_quit
+
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    sig_pump = QTimer()
+    sig_pump.setTimerType(Qt.TimerType.CoarseTimer)
+    sig_pump.start(500)
+    sig_pump.timeout.connect(lambda: None)
+
+    widget.show()
+    try:
+        return app.exec()
+    finally:
+        _cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

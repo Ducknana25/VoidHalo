@@ -1,0 +1,18 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local personal settings & internal reports
+config.json
+handoff_report_*.md
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp

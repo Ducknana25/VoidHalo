@@ -50,3 +50,5 @@ Requires **Python 3.10+**.
 | `R` / `Esc` | Reload `config.json` / Quit |
 
 Settings auto-save to a local `config.json` (created on first run from `config.example.json`).
+
+Hope you guys enjoy my little project inspired by cava and NCS's visualizer

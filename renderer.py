@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
@@ -49,6 +50,115 @@ THEME_ORDER = (
     "monochrome_ice",
 )
 
+CUSTOM_THEME_KEY = "custom"
+THEME_MENU_ORDER = THEME_ORDER + (CUSTOM_THEME_KEY,)
+
+DEFAULT_CUSTOM_THEME: dict[str, str] = {
+    "base": "#1B1035",
+    "primary": "#7C3AED",
+    "glow": "#06B6D4",
+    "secondary": "#38BDF8",
+    "accent": "#F0ABFC",
+    "core": DEFAULT_CORE_COLOR,
+}
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+OPACITY_MIN = 0.2
+OPACITY_MAX = 1.0
+GLOW_MIN = 0.0
+GLOW_MAX = 2.0
+
+
+def clamp_opacity(value: object, default: float = 1.0) -> float:
+    """Clamp user opacity safely to [0.2, 1.0], falling back on invalid/non-finite inputs."""
+    if isinstance(value, bool) or value is None:
+        return round(max(OPACITY_MIN, min(OPACITY_MAX, float(default))), 2)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return round(max(OPACITY_MIN, min(OPACITY_MAX, float(default))), 2)
+    if not math.isfinite(v):
+        return round(max(OPACITY_MIN, min(OPACITY_MAX, float(default))), 2)
+    return round(max(OPACITY_MIN, min(OPACITY_MAX, v)), 2)
+
+
+def clamp_glow_intensity(value: object, default: float = 1.0) -> float:
+    """Clamp glow intensity safely to [0.0, 2.0], falling back on invalid/non-finite inputs."""
+    if isinstance(value, bool) or value is None:
+        return round(max(GLOW_MIN, min(GLOW_MAX, float(default))), 2)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return round(max(GLOW_MIN, min(GLOW_MAX, float(default))), 2)
+    if not math.isfinite(v):
+        return round(max(GLOW_MIN, min(GLOW_MAX, float(default))), 2)
+    return round(max(GLOW_MIN, min(GLOW_MAX, v)), 2)
+
+
+def normalize_hex_color(value: object, fallback: str) -> str:
+    """Validate `#RGB` or `#RRGGBB` hex string and normalize to uppercase `#RRGGBB`."""
+    if isinstance(value, str):
+        s = value.strip()
+        if _HEX_COLOR_RE.match(s):
+            if len(s) == 4:
+                s = f"#{s[1]*2}{s[2]*2}{s[3]*2}"
+            return s.upper()
+    return fallback.upper()
+
+
+def normalize_custom_theme(
+    raw: object,
+    fallback_palette: Optional[dict] = None,
+) -> dict[str, str]:
+    """Sanitize a `custom_theme` mapping per-field, falling back safely on malformed entries."""
+    defaults = dict(DEFAULT_CUSTOM_THEME)
+    if not isinstance(raw, dict):
+        if isinstance(fallback_palette, dict):
+            spec = fallback_palette.get("spectrum")
+            if isinstance(spec, list) and len(spec) >= 5:
+                defaults["base"] = normalize_hex_color(spec[0], defaults["base"])
+                defaults["primary"] = normalize_hex_color(spec[1], defaults["primary"])
+                defaults["glow"] = normalize_hex_color(spec[2], defaults["glow"])
+                defaults["secondary"] = normalize_hex_color(spec[3], defaults["secondary"])
+                defaults["accent"] = normalize_hex_color(spec[4], defaults["accent"])
+            if "core_obsidian" in fallback_palette:
+                defaults["core"] = normalize_hex_color(fallback_palette.get("core_obsidian"), defaults["core"])
+        return defaults
+
+    # Optional legacy `spectrum` list inside `custom_theme` seeds per-field fallbacks if named keys omitted
+    seed = dict(defaults)
+    raw_spec = raw.get("spectrum")
+    if isinstance(raw_spec, list) and len(raw_spec) >= 5:
+        seed["base"] = normalize_hex_color(raw_spec[0], seed["base"])
+        seed["primary"] = normalize_hex_color(raw_spec[1], seed["primary"])
+        seed["glow"] = normalize_hex_color(raw_spec[2], seed["glow"])
+        seed["secondary"] = normalize_hex_color(raw_spec[3], seed["secondary"])
+        seed["accent"] = normalize_hex_color(raw_spec[4], seed["accent"])
+
+    core_val = raw.get("core", raw.get("core_obsidian"))
+    return {
+        "base": normalize_hex_color(raw.get("base"), seed["base"]),
+        "primary": normalize_hex_color(raw.get("primary"), seed["primary"]),
+        "glow": normalize_hex_color(raw.get("glow"), seed["glow"]),
+        "secondary": normalize_hex_color(raw.get("secondary"), seed["secondary"]),
+        "accent": normalize_hex_color(raw.get("accent"), seed["accent"]),
+        "core": normalize_hex_color(core_val, seed["core"]),
+    }
+
+
+def custom_theme_to_spectrum(custom_theme: dict[str, str]) -> list[str]:
+    """Convert a normalized `custom_theme` dict into VoidHalo's 5-stop spectrum list."""
+    ct = normalize_custom_theme(custom_theme)
+    return [ct["base"], ct["primary"], ct["glow"], ct["secondary"], ct["accent"]]
+
+
+def get_theme_label(theme_name: str) -> str:
+    key = str(theme_name or "").lower()
+    if key == CUSTOM_THEME_KEY:
+        return "Custom"
+    return THEMES.get(key, THEMES["cyan_mint"])["label"]
+
 THEMES: dict[str, dict] = {
     "cyan_mint": {
         "label": "Cyan-Mint",
@@ -77,13 +187,29 @@ THEMES: dict[str, dict] = {
 }
 
 
-def render_neon_ring_image(theme_name: str = "cyan_mint", size: int = 256) -> QImage:
+def _resolve_icon_spectrum(
+    theme_name: str = "cyan_mint",
+    spectrum: Optional[Sequence[str]] = None,
+) -> list[str]:
+    if spectrum is not None and len(spectrum) >= 5:
+        fallback = THEMES["cyan_mint"]["spectrum"]
+        return [normalize_hex_color(spectrum[i], fallback[i]) for i in range(5)]
+    return list(THEMES.get(theme_name, THEMES["cyan_mint"])["spectrum"])
+
+
+def render_neon_ring_image(
+    theme_name: str = "cyan_mint",
+    size: int = 256,
+    spectrum: Optional[Sequence[str]] = None,
+    core_color: Optional[str] = None,
+) -> QImage:
     """Render a crisp neon circular visualizer icon (used for System Tray & Desktop .ico)."""
-    spec = THEMES.get(theme_name, THEMES["cyan_mint"])["spectrum"]
+    spec = _resolve_icon_spectrum(theme_name, spectrum)
     c_base = QColor(spec[1])
     c_mid = QColor(spec[2])
     c_high = QColor(spec[3])
     c_peak = QColor(spec[4])
+    c_core = QColor(normalize_hex_color(core_color, DEFAULT_CORE_COLOR))
 
     img = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
     img.fill(Qt.GlobalColor.transparent)
@@ -124,7 +250,7 @@ def render_neon_ring_image(theme_name: str = "cyan_mint", size: int = 256) -> QI
 
     # Solid obsidian core + crisp glowing gradient ring
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(DEFAULT_CORE_COLOR))
+    p.setBrush(c_core)
     p.drawEllipse(QPointF(cx, cy), r, r)
 
     ring_grad = QLinearGradient(cx - r, cy - r, cx + r, cy + r)
@@ -139,11 +265,19 @@ def render_neon_ring_image(theme_name: str = "cyan_mint", size: int = 256) -> QI
     return img
 
 
-def make_tray_icon(theme_name: str = "cyan_mint") -> QIcon:
+def make_tray_icon(
+    theme_name: str = "cyan_mint",
+    spectrum: Optional[Sequence[str]] = None,
+    core_color: Optional[str] = None,
+) -> QIcon:
     """Create a multi-resolution QIcon for the Windows System Tray."""
     icon = QIcon()
     for sz in (16, 24, 32, 48, 64):
-        icon.addPixmap(QPixmap.fromImage(render_neon_ring_image(theme_name, sz)))
+        icon.addPixmap(
+            QPixmap.fromImage(
+                render_neon_ring_image(theme_name, sz, spectrum=spectrum, core_color=core_color)
+            )
+        )
     return icon
 
 
@@ -221,6 +355,9 @@ class CircularVisualizerRenderer:
 
         self.core_color = QColor(DEFAULT_CORE_COLOR)
         self.palette_colors: list[QColor] = [QColor(h) for h in DEFAULT_SPECTRUM_HEX]
+        self._active_spectrum_hex: list[str] = list(DEFAULT_SPECTRUM_HEX)
+        self._default_core_hex: str = DEFAULT_CORE_COLOR
+        self._custom_theme: dict[str, str] = dict(DEFAULT_CUSTOM_THEME)
         self._rng = np.random.default_rng()
 
         # Pre-baked static caches (rebuilt only on config/icon/palette/debounced-scale changes)
@@ -228,6 +365,8 @@ class CircularVisualizerRenderer:
         self._disc_sprite_pad: float = 0.42
         self._disc_built_scale: float = 1.0
         self.disc_rebuild_count: int = 0
+        # Reused offscreen buffer for bleed-free sub-100% opacity compositing (allocated on size change only)
+        self._opacity_buffer: Optional[QImage] = None
         # Pre-rendered unscaled particle sprites (sizes x colors -> zero per-frame scaling!)
         self._particle_sprites: list[QPixmap] = []
         self._particle_half_sizes: np.ndarray = np.empty(0, dtype=np.float32)
@@ -329,23 +468,35 @@ class CircularVisualizerRenderer:
         self.shake_strength = self._raw_shake_strength * self.scale
         self.current_radius = self.base_radius
 
-        self.glow_intensity = max(0.0, min(2.0, float(config.get("glow_intensity", 1.0))))
+        self.glow_intensity = clamp_glow_intensity(config.get("glow_intensity", 1.0))
         self.particle_count = max(0, min(220, int(config.get("particle_count", 95))))
         self.num_full_bins = max(32, int(config.get("num_half_bins", 64)) * 2)
 
         pal_cfg = config.get("palette", {})
-        self.core_color = QColor(pal_cfg.get("core_obsidian", DEFAULT_CORE_COLOR))
-        theme_key = str(config.get("theme", "cyan_mint") or "cyan_mint").lower()
+        if not isinstance(pal_cfg, dict):
+            pal_cfg = {}
+        self._default_core_hex = normalize_hex_color(pal_cfg.get("core_obsidian"), DEFAULT_CORE_COLOR)
+        self._custom_theme = normalize_custom_theme(
+            config.get("custom_theme"),
+            fallback_palette=pal_cfg if "custom_theme" not in config else None,
+        )
+
+        theme_key = str(config.get("theme", "cyan_mint") or "cyan_mint").strip().lower()
         if theme_key in THEMES:
             self.theme_name = theme_key
-            hex_list = THEMES[theme_key]["spectrum"]
+            hex_list = list(THEMES[theme_key]["spectrum"])
+            self.core_color = QColor(self._default_core_hex)
+        elif theme_key == CUSTOM_THEME_KEY:
+            self.theme_name = CUSTOM_THEME_KEY
+            hex_list = custom_theme_to_spectrum(self._custom_theme)
+            self.core_color = QColor(self._custom_theme["core"])
         else:
-            self.theme_name = "custom"
-            hex_list = pal_cfg.get("spectrum", DEFAULT_SPECTRUM_HEX)
-        if isinstance(hex_list, list) and len(hex_list) >= 2:
-            self.palette_colors = [QColor(str(h)) for h in hex_list]
-        else:
-            self.palette_colors = [QColor(h) for h in DEFAULT_SPECTRUM_HEX]
+            self.theme_name = "cyan_mint"
+            hex_list = list(THEMES["cyan_mint"]["spectrum"])
+            self.core_color = QColor(self._default_core_hex)
+
+        self._active_spectrum_hex = list(hex_list)
+        self.palette_colors = [QColor(h) for h in hex_list]
 
         if len(self._ring_cos) != self.num_full_bins:
             ring_angles = (
@@ -402,13 +553,54 @@ class CircularVisualizerRenderer:
     def has_custom_icon(self) -> bool:
         return bool(self._icon_path and self._icon_loaded)
 
-    def set_theme(self, theme_name: str) -> bool:
-        """Switch color theme and immediately rebuild styles, ember sprites, and center disc cache."""
-        key = str(theme_name).lower()
-        if key not in THEMES:
+    def get_active_spectrum_hex(self) -> list[str]:
+        return list(self._active_spectrum_hex)
+
+    def get_core_color_hex(self) -> str:
+        return self.core_color.name().upper()
+
+    def set_glow_intensity(self, value: float) -> float:
+        """Update glow intensity (clamped 0.0..2.0) and rebuild glow styles + disc aura cache."""
+        clamped = clamp_glow_intensity(value)
+        if abs(clamped - self.glow_intensity) < 1e-4:
+            return self.glow_intensity
+        self.glow_intensity = clamped
+        self._rebuild_cached_styles()
+        self._rebuild_disc_sprite()
+        return self.glow_intensity
+
+    def set_custom_theme(self, custom_theme: Optional[dict], activate: bool = True) -> dict[str, str]:
+        """Validate and store custom hex palette, optionally activating `theme = "custom"`."""
+        self._custom_theme = normalize_custom_theme(custom_theme)
+        if activate or self.theme_name == CUSTOM_THEME_KEY:
+            self.theme_name = CUSTOM_THEME_KEY
+            self._active_spectrum_hex = custom_theme_to_spectrum(self._custom_theme)
+            self.palette_colors = [QColor(h) for h in self._active_spectrum_hex]
+            self.core_color = QColor(self._custom_theme["core"])
+            self._rebuild_cached_styles()
+            self._rebuild_particle_sprites()
+            self._rebuild_disc_sprite()
+            if len(self._p_sidx) and len(self._particle_sprites):
+                self._p_sidx %= len(self._particle_sprites)
+        return dict(self._custom_theme)
+
+    def set_theme(self, theme_name: str, custom_theme: Optional[dict] = None) -> bool:
+        """Switch color theme (built-in or `custom`) and immediately rebuild styles, sprites, and disc cache."""
+        key = str(theme_name or "").strip().lower()
+        if key == CUSTOM_THEME_KEY:
+            if custom_theme is not None:
+                self._custom_theme = normalize_custom_theme(custom_theme)
+            self.theme_name = CUSTOM_THEME_KEY
+            self._active_spectrum_hex = custom_theme_to_spectrum(self._custom_theme)
+            self.palette_colors = [QColor(h) for h in self._active_spectrum_hex]
+            self.core_color = QColor(self._custom_theme["core"])
+        elif key in THEMES:
+            self.theme_name = key
+            self._active_spectrum_hex = list(THEMES[key]["spectrum"])
+            self.palette_colors = [QColor(h) for h in self._active_spectrum_hex]
+            self.core_color = QColor(self._default_core_hex)
+        else:
             return False
-        self.theme_name = key
-        self.palette_colors = [QColor(h) for h in THEMES[key]["spectrum"]]
         self._rebuild_cached_styles()
         self._rebuild_particle_sprites()
         self._rebuild_disc_sprite()
@@ -493,7 +685,7 @@ class CircularVisualizerRenderer:
         grad.setStops(stops)
 
     def _rebuild_cached_styles(self) -> None:
-        g = min(1.5, self.glow_intensity)
+        g = clamp_glow_intensity(self.glow_intensity)
         s = self.scale
         inner_ratio = self.base_radius / max(self.base_radius + 12.0 * s, self.base_radius + self.max_wave_height)
 
@@ -503,7 +695,7 @@ class CircularVisualizerRenderer:
         self._configure_radial_stops(self._grad_bars, inner_ratio, alpha_mult=1.0)
 
         # Layered translucent brushes for low-cost neon wave glow
-        self._brush_glow_outer = QBrush(self.lerp_color(0.46, int(44 * g)))
+        self._brush_glow_outer = QBrush(self.lerp_color(0.46, min(255, int(round(44 * g)))))
         self._brush_wave_mid = QBrush(self.lerp_color(0.60, 108))
         self._brush_osc_fill = QBrush(self.lerp_color(0.46, 52))
 
@@ -512,12 +704,12 @@ class CircularVisualizerRenderer:
 
         # FlatCap avoids 192-arc CPU tessellation (5.5x faster than RoundCap!)
         bar_width = max(1.8, min(14.0, (math.tau * (self.base_radius + 6.0 * s) / self._bar_count) * 0.56))
-        self._pen_bars_glow = QPen(self.lerp_color(0.55, int(48 * g)), bar_width * 2.1)
+        self._pen_bars_glow = QPen(self.lerp_color(0.55, min(255, int(round(48 * g)))), bar_width * 2.1)
         self._pen_bars_glow.setCapStyle(Qt.PenCapStyle.FlatCap)
         self._pen_bars_main = QPen(QBrush(self._grad_bars), bar_width)
         self._pen_bars_main.setCapStyle(Qt.PenCapStyle.FlatCap)
 
-        self._pen_osc_glow = QPen(self.lerp_color(0.62, int(74 * g)), max(3.0, 6.5 * s))
+        self._pen_osc_glow = QPen(self.lerp_color(0.62, min(255, int(round(74 * g)))), max(3.0, 6.5 * s))
         self._pen_osc_glow.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
         self._pen_osc_core = QPen(self.lerp_color(0.96, 248), max(1.3, 2.1 * s))
         self._pen_osc_core.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
@@ -544,14 +736,14 @@ class CircularVisualizerRenderer:
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # 1. Soft cyan-mint ambient aura baked directly around the disc (zero per-frame halo gradient!)
-        if self.glow_intensity > 0.01:
-            g = min(1.4, self.glow_intensity)
+        # 1. Soft ambient aura baked directly around the disc (zero per-frame halo gradient!)
+        g = clamp_glow_intensity(self.glow_intensity)
+        if g > 0.01:
             c_in = self.lerp_color(0.58)
             c_mid = self.lerp_color(0.32)
             aura = QRadialGradient(cx, cy, r + pad)
-            aura.setColorAt(0.55, QColor(c_in.red(), c_in.green(), c_in.blue(), int(96 * g)))
-            aura.setColorAt(0.78, QColor(c_mid.red(), c_mid.green(), c_mid.blue(), int(40 * g)))
+            aura.setColorAt(0.55, QColor(c_in.red(), c_in.green(), c_in.blue(), min(240, int(round(96 * g)))))
+            aura.setColorAt(0.78, QColor(c_mid.red(), c_mid.green(), c_mid.blue(), min(200, int(round(40 * g)))))
             aura.setColorAt(1.0, QColor(c_mid.red(), c_mid.green(), c_mid.blue(), 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(aura))
@@ -559,10 +751,11 @@ class CircularVisualizerRenderer:
 
         if self.transparent_center:
             # 2-5 (Hollow Halo): Multi-pass outward glow + hard clear inside ring so zero glow leaks inward
-            for w, a, t_col in ((13.0 * stroke_s, 48, 0.55), (7.0 * stroke_s, 102, 0.72)):
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(self.lerp_color(t_col, a), max(1.5, w)))
-                p.drawEllipse(QPointF(cx, cy), r, r)
+            if g > 0.01:
+                for w, a, t_col in ((13.0 * stroke_s, 48, 0.55), (7.0 * stroke_s, 102, 0.72)):
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(self.lerp_color(t_col, min(255, int(round(a * g)))), max(1.5, w)))
+                    p.drawEllipse(QPointF(cx, cy), r, r)
 
             # Punch out a razor-clean transparent hole strictly inside the ring perimeter
             p.save()
@@ -588,11 +781,12 @@ class CircularVisualizerRenderer:
             p.setBrush(QBrush(shadow_grad))
             p.drawEllipse(QPointF(cx, cy), collar_r, collar_r)
 
-            # 3. Multi-pass glowing cyan-mint rim halo
-            for w, a, t_col in ((13.0 * stroke_s, 44, 0.55), (7.0 * stroke_s, 96, 0.72)):
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(self.lerp_color(t_col, a), max(1.5, w)))
-                p.drawEllipse(QPointF(cx, cy), r, r)
+            # 3. Multi-pass glowing rim halo
+            if g > 0.01:
+                for w, a, t_col in ((13.0 * stroke_s, 44, 0.55), (7.0 * stroke_s, 96, 0.72)):
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(self.lerp_color(t_col, min(255, int(round(a * g)))), max(1.5, w)))
+                    p.drawEllipse(QPointF(cx, cy), r, r)
 
             # 4. Solid pitch-black obsidian core (#090B10)
             core_grad = QRadialGradient(cx - r * 0.2, cy - r * 0.22, r * 1.25)
@@ -957,7 +1151,14 @@ class CircularVisualizerRenderer:
         painter.setPen(self._pen_bars_main)
         painter.drawLines(lines)
 
-    def _draw_center_disc(self, painter: QPainter, cx: float, cy: float, frame: AudioFrame) -> None:
+    def _draw_center_disc(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        frame: AudioFrame,
+        paint_hit_test: bool = True,
+    ) -> None:
         r = self.current_radius
 
         if self.transparent_center:
@@ -970,9 +1171,10 @@ class CircularVisualizerRenderer:
             painter.drawEllipse(QPointF(cx, cy), clear_r, clear_r)
 
             # 2. Invisible 1/255-alpha hit-test disc keeps Windows DWM drag/wheel/right-click responsive
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            painter.setBrush(self._brush_hit_test)
-            painter.drawEllipse(QPointF(cx, cy), clear_r, clear_r)
+            if paint_hit_test:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                painter.setBrush(self._brush_hit_test)
+                painter.drawEllipse(QPointF(cx, cy), clear_r, clear_r)
             painter.restore()
 
         # 3. Single pre-baked blit (hollow neon halo OR solid obsidian core + icon/inner rings)
@@ -1024,14 +1226,28 @@ class CircularVisualizerRenderer:
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._toast_text)
         painter.restore()
 
-    def render(self, painter: QPainter, width: int, height: int, frame: AudioFrame) -> None:
+    def _draw_hit_test_disc(self, painter: QPainter, cx: float, cy: float) -> None:
+        """Paint an imperceptible 1/255-alpha disc so Win32 hit-testing stays solid at low opacity."""
+        hit_r = max(self.base_radius, self.current_radius) + 14.0 * self.scale
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.setOpacity(1.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._brush_hit_test)
+        painter.drawEllipse(QPointF(cx, cy), hit_r, hit_r)
+        painter.restore()
+
+    def _draw_visual_layers(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        frame: AudioFrame,
+        paint_inner_hit_test: bool,
+    ) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        cx = width * 0.5 + self._shake_offset.x()
-        cy = height * 0.5 + self._shake_offset.y()
-        self.center_offset = QPointF(cx, cy)
-
-        # 1. Vectorized unscaled glowing cyan/mint embers
+        # 1. Vectorized unscaled glowing embers
         self._draw_particles(painter, cx, cy, frame)
 
         # 2. Active visualizer spectrum / oscilloscope
@@ -1043,7 +1259,74 @@ class CircularVisualizerRenderer:
             self._draw_wave_mode(painter, cx, cy, frame)
 
         # 3. Single pre-baked obsidian center disc (+ ambient aura + circular icon / inner rings)
-        self._draw_center_disc(painter, cx, cy, frame)
+        self._draw_center_disc(painter, cx, cy, frame, paint_hit_test=paint_inner_hit_test)
 
         # 4. Transient feedback pill
         self._draw_toast(painter, cx, cy)
+
+    def render(
+        self,
+        painter: QPainter,
+        width: int,
+        height: int,
+        frame: AudioFrame,
+        effective_opacity: float = 1.0,
+        click_through: bool = False,
+    ) -> None:
+        eff = max(0.0, min(1.0, float(effective_opacity)))
+        cx = width * 0.5 + self._shake_offset.x()
+        cy = height * 0.5 + self._shake_offset.y()
+        self.center_offset = QPointF(cx, cy)
+
+        # Fully faded out on silence -> paint nothing (alpha=0) so desktop clicks are never blocked
+        if eff <= 0.01:
+            return
+
+        if eff >= 0.999:
+            if not click_through:
+                self._draw_hit_test_disc(painter, cx, cy)
+            self._draw_visual_layers(
+                painter,
+                cx,
+                cy,
+                frame,
+                paint_inner_hit_test=(not click_through),
+            )
+            return
+
+        # Sub-100% opacity: composite visual layers offscreen to avoid internal layer bleed-through,
+        # then paint the 1/255 hit-test fill at full opacity underneath before blitting at `eff`.
+        device = painter.device()
+        dpr = float(device.devicePixelRatioF()) if device is not None else 1.0
+        dpr = max(1.0, dpr)
+        phys_w = max(1, int(round(width * dpr)))
+        phys_h = max(1, int(round(height * dpr)))
+        if (
+            self._opacity_buffer is None
+            or self._opacity_buffer.width() != phys_w
+            or self._opacity_buffer.height() != phys_h
+            or abs(self._opacity_buffer.devicePixelRatio() - dpr) > 1e-3
+        ):
+            self._opacity_buffer = QImage(phys_w, phys_h, QImage.Format.Format_ARGB32_Premultiplied)
+            self._opacity_buffer.setDevicePixelRatio(dpr)
+
+        self._opacity_buffer.fill(Qt.GlobalColor.transparent)
+        buf_painter = QPainter(self._opacity_buffer)
+        try:
+            self._draw_visual_layers(
+                buf_painter,
+                cx,
+                cy,
+                frame,
+                paint_inner_hit_test=False,
+            )
+        finally:
+            buf_painter.end()
+
+        if not click_through:
+            self._draw_hit_test_disc(painter, cx, cy)
+
+        painter.save()
+        painter.setOpacity(eff)
+        painter.drawImage(0, 0, self._opacity_buffer)
+        painter.restore()

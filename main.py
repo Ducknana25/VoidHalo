@@ -29,7 +29,15 @@ from PySide6.QtGui import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon, QWidget
 
-from audio import AudioFrame, LAYOUT_MODES, LoopbackAudio, SpectrumProcessor
+from audio import (
+    AudioFrame,
+    LAYOUT_MODES,
+    LoopbackAudio,
+    REACTIVITY_ORDER,
+    REACTIVITY_PRESETS,
+    SpectrumProcessor,
+    normalize_reactivity,
+)
 from os_integration import (
     SCALE_LERP_EPSILON,
     ScreenRect,
@@ -41,12 +49,19 @@ from os_integration import (
     validate_window_position,
 )
 from renderer import (
+    CUSTOM_THEME_KEY,
     CircularVisualizerRenderer,
+    DEFAULT_CUSTOM_THEME,
     THEMES,
+    THEME_MENU_ORDER,
     THEME_ORDER,
+    clamp_glow_intensity,
+    clamp_opacity,
     clamp_scale,
     compute_scaled_window_size,
+    get_theme_label,
     make_tray_icon,
+    normalize_custom_theme,
 )
 
 
@@ -71,6 +86,103 @@ SIZE_PRESETS = (
     ("XL (1.8x)", 1.8),
 )
 
+OPACITY_PRESETS = (
+    ("100%", 1.0),
+    ("80%", 0.8),
+    ("60%", 0.6),
+    ("40%", 0.4),
+    ("20%", 0.2),
+)
+
+GLOW_PRESETS = (
+    ("Off (0.0x)", 0.0),
+    ("Subtle (0.5x)", 0.5),
+    ("Normal (1.0x)", 1.0),
+    ("Vibrant (1.6x)", 1.6),
+)
+
+FADE_DELAY_MIN = 0.0
+FADE_DELAY_MAX = 30.0
+FADE_MIN_OPACITY_MIN = 0.0
+FADE_MIN_OPACITY_MAX = 0.5
+FADE_OUT_RATE = 3.2
+FADE_IN_RATE = 14.0
+FADE_EPSILON = 0.004
+
+
+def clamp_fade_delay(value: object, default: float = 2.5) -> float:
+    if isinstance(value, bool) or value is None:
+        return round(max(FADE_DELAY_MIN, min(FADE_DELAY_MAX, float(default))), 2)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return round(max(FADE_DELAY_MIN, min(FADE_DELAY_MAX, float(default))), 2)
+    if not math.isfinite(v):
+        return round(max(FADE_DELAY_MIN, min(FADE_DELAY_MAX, float(default))), 2)
+    return round(max(FADE_DELAY_MIN, min(FADE_DELAY_MAX, v)), 2)
+
+
+def clamp_fade_min_opacity(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return round(max(FADE_MIN_OPACITY_MIN, min(FADE_MIN_OPACITY_MAX, float(default))), 2)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return round(max(FADE_MIN_OPACITY_MIN, min(FADE_MIN_OPACITY_MAX, float(default))), 2)
+    if not math.isfinite(v):
+        return round(max(FADE_MIN_OPACITY_MIN, min(FADE_MIN_OPACITY_MAX, float(default))), 2)
+    return round(max(FADE_MIN_OPACITY_MIN, min(FADE_MIN_OPACITY_MAX, v)), 2)
+
+
+def compute_effective_opacity(user_opacity: float, fade_factor: float) -> float:
+    """Compose user base opacity multiplicatively with silence fade factor."""
+    base = clamp_opacity(user_opacity)
+    factor = max(0.0, min(1.0, float(fade_factor)))
+    return max(0.0, min(1.0, base * factor))
+
+
+def step_silence_fade(
+    fade_factor: float,
+    silence_elapsed: float,
+    dt: float,
+    is_silent: bool,
+    enabled: bool,
+    delay_sec: float = 2.5,
+    min_opacity: float = 0.0,
+) -> tuple[float, float, bool]:
+    """Advance silence fade-out/fade-in state smoothly.
+
+    Returns `(next_fade_factor, next_silence_elapsed, settled)`.
+    When `settled` is True, no opacity animation is in progress so idle-sleep can engage.
+    """
+    if not enabled:
+        return 1.0, 0.0, True
+
+    safe_dt = max(0.0, min(0.5, float(dt)))
+    floor = clamp_fade_min_opacity(min_opacity, 0.0)
+    delay = clamp_fade_delay(delay_sec, 2.5)
+    cur = max(floor, min(1.0, float(fade_factor)))
+
+    if not is_silent:
+        if abs(1.0 - cur) <= FADE_EPSILON:
+            return 1.0, 0.0, True
+        nxt = cur + (1.0 - cur) * (1.0 - math.exp(-safe_dt * FADE_IN_RATE))
+        if abs(1.0 - nxt) <= FADE_EPSILON:
+            return 1.0, 0.0, True
+        return nxt, 0.0, False
+
+    new_elapsed = min(delay + 1.0, max(0.0, float(silence_elapsed)) + safe_dt)
+    if new_elapsed < delay:
+        return cur, new_elapsed, True
+
+    if abs(cur - floor) <= FADE_EPSILON:
+        return floor, new_elapsed, True
+    nxt = cur + (floor - cur) * (1.0 - math.exp(-safe_dt * FADE_OUT_RATE))
+    if abs(nxt - floor) <= FADE_EPSILON:
+        return floor, new_elapsed, True
+    return nxt, new_elapsed, False
+
+
 DEFAULT_CONFIG: dict = {
     "window_size": 760,
     "scale": 1.0,
@@ -86,6 +198,12 @@ DEFAULT_CONFIG: dict = {
     "click_through": False,
     "fullscreen_auto_hide": True,
     "start_with_windows": False,
+    "opacity": 1.0,
+    "glow_intensity": 1.0,
+    "fade_on_silence": False,
+    "fade_delay_sec": 2.5,
+    "fade_min_opacity": 0.0,
+    "reactivity": "balanced",
     "sensitivity": 1.0,
     "base_radius": 108,
     "max_wave_height": 135,
@@ -97,16 +215,22 @@ DEFAULT_CONFIG: dict = {
     "monstercat_smoothing": 1.55,
     "shake_strength": 6.0,
     "particle_count": 95,
-    "glow_intensity": 1.0,
     "icon_path": "",
+    "custom_theme": dict(DEFAULT_CUSTOM_THEME),
     "palette": {
         "core_obsidian": "#090B10",
         "spectrum": ["#005F73", "#00B4D8", "#00F0FF", "#2EE6A6", "#A8FFE0"],
     },
 }
 
-def build_menu_stylesheet(theme_name: str = "cyan_mint") -> str:
-    spec = THEMES.get(theme_name, THEMES["cyan_mint"])["spectrum"]
+def build_menu_stylesheet(
+    theme_name: str = "cyan_mint",
+    spectrum: Optional[list[str] | tuple[str, ...]] = None,
+) -> str:
+    if spectrum is not None and len(spectrum) >= 5:
+        spec = spectrum
+    else:
+        spec = THEMES.get(theme_name, THEMES["cyan_mint"])["spectrum"]
     border_hex = spec[1]
     peak_hex = spec[4]
     return f"""
@@ -161,14 +285,43 @@ def load_config(path: Path) -> dict:
             with path.open("r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
             if isinstance(loaded, dict):
+                bool_keys = (
+                    "always_on_top",
+                    "lock_position",
+                    "transparent_center",
+                    "click_through",
+                    "fullscreen_auto_hide",
+                    "start_with_windows",
+                    "fade_on_silence",
+                )
                 for key, val in loaded.items():
                     if key == "palette" and isinstance(val, dict):
                         cfg["palette"].update(val)
-                    elif key in ("always_on_top", "lock_position", "transparent_center", "click_through", "fullscreen_auto_hide", "start_with_windows"):
+                    elif key == "custom_theme":
+                        cfg["custom_theme"] = normalize_custom_theme(val)
+                    elif key in bool_keys:
                         if val is not None:
                             cfg[key] = bool(val)
+                    elif key == "opacity":
+                        cfg["opacity"] = clamp_opacity(val, DEFAULT_CONFIG["opacity"])
+                    elif key == "glow_intensity":
+                        cfg["glow_intensity"] = clamp_glow_intensity(val, DEFAULT_CONFIG["glow_intensity"])
+                    elif key == "fade_delay_sec":
+                        cfg["fade_delay_sec"] = clamp_fade_delay(val, DEFAULT_CONFIG["fade_delay_sec"])
+                    elif key == "fade_min_opacity":
+                        cfg["fade_min_opacity"] = clamp_fade_min_opacity(val, DEFAULT_CONFIG["fade_min_opacity"])
+                    elif key == "reactivity":
+                        cfg["reactivity"] = normalize_reactivity(val, DEFAULT_CONFIG["reactivity"])
+                    elif key == "theme":
+                        if isinstance(val, str) and val.strip().lower() in THEME_MENU_ORDER:
+                            cfg["theme"] = val.strip().lower()
+                        else:
+                            cfg["theme"] = DEFAULT_CONFIG["theme"]
                     else:
                         cfg[key] = val
+
+                if cfg["theme"] == CUSTOM_THEME_KEY and "custom_theme" not in loaded:
+                    cfg["custom_theme"] = normalize_custom_theme(None, fallback_palette=cfg["palette"])
         except Exception as exc:
             _safe_err(f"[config] Failed to parse {path}: {exc}. Using defaults.")
     else:
@@ -257,6 +410,7 @@ class SyntheticAudioSource:
             treble_tilt=float(config.get("treble_tilt", 0.48)),
             monstercat_smoothing=float(config.get("monstercat_smoothing", 1.55)),
             sensitivity=float(config.get("sensitivity", 1.0)),
+            reactivity=normalize_reactivity(config.get("reactivity", "balanced")),
         )
 
     def has_recent_audio(self) -> bool:
@@ -267,11 +421,13 @@ class SyntheticAudioSource:
         sensitivity: Optional[float] = None,
         treble_tilt: Optional[float] = None,
         monstercat_smoothing: Optional[float] = None,
+        reactivity: Optional[str] = None,
     ) -> None:
         self.processor.update_params(
             sensitivity=sensitivity,
             treble_tilt=treble_tilt,
             monstercat_smoothing=monstercat_smoothing,
+            reactivity=reactivity,
         )
 
     def get_frame(self, dt: float, layout_mode: str = "mirrored") -> AudioFrame:
@@ -346,7 +502,7 @@ class DesktopVisualizerWidget(QWidget):
         )
         if override_halo is not None:
             self.config["transparent_center"] = bool(override_halo)
-        if override_theme and override_theme in THEMES:
+        if override_theme and override_theme in THEME_MENU_ORDER:
             self.config["theme"] = override_theme
         if override_layout and override_layout in LAYOUT_MODES:
             self.config["layout_mode"] = override_layout
@@ -363,6 +519,20 @@ class DesktopVisualizerWidget(QWidget):
         self._fullscreen_hidden = False
         self._click_through = False
         self._fullscreen_auto_hide = bool(self.config.get("fullscreen_auto_hide", True))
+
+        # Phase B visual opacity & silence fade state
+        self._user_opacity: float = clamp_opacity(self.config.get("opacity", 1.0))
+        self.config["opacity"] = self._user_opacity
+        self._fade_on_silence: bool = bool(self.config.get("fade_on_silence", False))
+        self.config["fade_on_silence"] = self._fade_on_silence
+        self._fade_delay_sec: float = clamp_fade_delay(self.config.get("fade_delay_sec", 2.5))
+        self.config["fade_delay_sec"] = self._fade_delay_sec
+        self._fade_min_opacity: float = clamp_fade_min_opacity(self.config.get("fade_min_opacity", 0.0))
+        self.config["fade_min_opacity"] = self._fade_min_opacity
+        self._silence_elapsed: float = 0.0
+        self._fade_factor: float = 1.0
+        self._effective_opacity: float = compute_effective_opacity(self._user_opacity, self._fade_factor)
+        self._applied_window_opacity: float = -1.0
         self._startup_manager = (
             startup_manager if startup_manager is not None else StartupManager(app_dir=APP_DIR)
         )
@@ -411,6 +581,10 @@ class DesktopVisualizerWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._apply_window_flags(bool(self.config.get("always_on_top", True)), initial=True)
+        # Keep OS layered windowOpacity at 1.0; apply visual opacity inside QPainter so
+        # Win32 per-pixel hit-testing stays reliable down to 20% opacity.
+        self.setWindowOpacity(1.0)
+        self._apply_effective_opacity(force=True)
 
         # Renderer (initialized first so scaled window size guarantees zero bloom clipping)
         self.renderer = CircularVisualizerRenderer(self.config)
@@ -443,6 +617,7 @@ class DesktopVisualizerWidget(QWidget):
                 treble_tilt=float(self.config.get("treble_tilt", 0.48)),
                 monstercat_smoothing=float(self.config.get("monstercat_smoothing", 1.55)),
                 sensitivity=float(self.config.get("sensitivity", 1.0)),
+                reactivity=normalize_reactivity(self.config.get("reactivity", "balanced")),
             )
 
         # Debounced timers for smooth scrolling (prevent pixmap thrash & disk spam)
@@ -465,7 +640,15 @@ class DesktopVisualizerWidget(QWidget):
         # System Tray icon for zero-terminal control
         self._tray: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
+        self._tray_submenus: list[QMenu] = []
+        self._tray_opacity_menu: Optional[QMenu] = None
+        self._tray_glow_menu: Optional[QMenu] = None
+        self._tray_theme_actions: dict[str, QAction] = {}
+        self._tray_reactivity_actions: dict[str, QAction] = {}
+        self._tray_opacity_actions: list[tuple[float, QAction]] = []
+        self._tray_glow_actions: list[tuple[float, QAction]] = []
         self._tray_act_toggle_vis: Optional[QAction] = None
+        self._tray_act_fade_silence: Optional[QAction] = None
         self._tray_act_eco: Optional[QAction] = None
         self._tray_act_ghost: Optional[QAction] = None
         self._tray_act_fullscreen: Optional[QAction] = None
@@ -492,20 +675,108 @@ class DesktopVisualizerWidget(QWidget):
         # Monitor disconnect / resolution change guard
         self._connect_screen_signals()
 
+    def _active_menu_stylesheet(self) -> str:
+        return build_menu_stylesheet(
+            self.renderer.theme_name,
+            spectrum=self.renderer.get_active_spectrum_hex(),
+        )
+
+    def _make_active_tray_icon(self) -> QIcon:
+        return make_tray_icon(
+            self.renderer.theme_name,
+            spectrum=self.renderer.get_active_spectrum_hex(),
+            core_color=self.renderer.get_core_color_hex(),
+        )
+
     def _init_system_tray(self) -> None:
-        tray = QSystemTrayIcon(make_tray_icon(self.renderer.theme_name), self)
-        tray.setToolTip(f"VoidHalo — {THEMES.get(self.renderer.theme_name, THEMES['cyan_mint'])['label']}")
+        stylesheet = self._active_menu_stylesheet()
+        tray = QSystemTrayIcon(self._make_active_tray_icon(), self)
+        tray.setToolTip(f"VoidHalo — {get_theme_label(self.renderer.theme_name)}")
 
         menu = QMenu()
-        menu.setStyleSheet(build_menu_stylesheet(self.renderer.theme_name))
+        menu.setStyleSheet(stylesheet)
+        self._tray_submenus = []
+        self._tray_theme_actions = {}
+        self._tray_reactivity_actions = {}
+        self._tray_opacity_actions = []
+        self._tray_glow_actions = []
 
         act_vis = QAction("Hide VoidHalo", menu)
         act_vis.triggered.connect(self.toggle_visibility)
         menu.addAction(act_vis)
 
-        act_theme = QAction("Cycle Theme  [C]", menu)
-        act_theme.triggered.connect(self.cycle_theme)
-        menu.addAction(act_theme)
+        # Theme submenu (6 built-in + Custom)
+        theme_menu = QMenu("Theme  [C]", menu)
+        theme_menu.setStyleSheet(stylesheet)
+        theme_group = QActionGroup(theme_menu)
+        theme_group.setExclusive(True)
+        for key in THEME_MENU_ORDER:
+            act = QAction(get_theme_label(key), theme_menu)
+            act.setCheckable(True)
+            act.setChecked(self.renderer.theme_name == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_theme(k))
+            theme_group.addAction(act)
+            theme_menu.addAction(act)
+            self._tray_theme_actions[key] = act
+        menu.addMenu(theme_menu)
+        self._tray_submenus.append(theme_menu)
+
+        # Reactivity presets submenu
+        react_menu = QMenu("Reactivity", menu)
+        react_menu.setStyleSheet(stylesheet)
+        react_group = QActionGroup(react_menu)
+        react_group.setExclusive(True)
+        cur_react = normalize_reactivity(self.config.get("reactivity", "balanced"))
+        for key in REACTIVITY_ORDER:
+            act = QAction(str(REACTIVITY_PRESETS[key]["label"]), react_menu)
+            act.setCheckable(True)
+            act.setChecked(cur_react == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_reactivity(k))
+            react_group.addAction(act)
+            react_menu.addAction(act)
+            self._tray_reactivity_actions[key] = act
+        menu.addMenu(react_menu)
+        self._tray_submenus.append(react_menu)
+
+        # Opacity submenu
+        opacity_menu = QMenu(f"Opacity ({int(round(self._user_opacity * 100))}%)", menu)
+        opacity_menu.setStyleSheet(stylesheet)
+        opacity_group = QActionGroup(opacity_menu)
+        opacity_group.setExclusive(True)
+        for label, preset in OPACITY_PRESETS:
+            act = QAction(label, opacity_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(self._user_opacity - preset) < 0.015)
+            act.triggered.connect(lambda checked=False, val=preset: self.set_opacity(val))
+            opacity_group.addAction(act)
+            opacity_menu.addAction(act)
+            self._tray_opacity_actions.append((preset, act))
+        menu.addMenu(opacity_menu)
+        self._tray_opacity_menu = opacity_menu
+        self._tray_submenus.append(opacity_menu)
+
+        # Glow Intensity submenu
+        glow_menu = QMenu(f"Glow Intensity ({self.renderer.glow_intensity:.1f}x)", menu)
+        glow_menu.setStyleSheet(stylesheet)
+        glow_group = QActionGroup(glow_menu)
+        glow_group.setExclusive(True)
+        for label, preset in GLOW_PRESETS:
+            act = QAction(label, glow_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(self.renderer.glow_intensity - preset) < 0.015)
+            act.triggered.connect(lambda checked=False, val=preset: self.set_glow_intensity(val))
+            glow_group.addAction(act)
+            glow_menu.addAction(act)
+            self._tray_glow_actions.append((preset, act))
+        menu.addMenu(glow_menu)
+        self._tray_glow_menu = glow_menu
+        self._tray_submenus.append(glow_menu)
+
+        act_fade_silence = QAction("Fade Out on Silence", menu)
+        act_fade_silence.setCheckable(True)
+        act_fade_silence.setChecked(self._fade_on_silence)
+        act_fade_silence.triggered.connect(self.toggle_fade_on_silence)
+        menu.addAction(act_fade_silence)
 
         act_eco = QAction("30 FPS Eco Mode", menu)
         act_eco.setCheckable(True)
@@ -535,6 +806,10 @@ class DesktopVisualizerWidget(QWidget):
 
         menu.addSeparator()
 
+        act_reload = QAction("Reload config.json  [R]", menu)
+        act_reload.triggered.connect(self.reload_config)
+        menu.addAction(act_reload)
+
         act_quit = QAction("Quit VoidHalo", menu)
         act_quit.triggered.connect(self.close)
         menu.addAction(act_quit)
@@ -546,6 +821,7 @@ class DesktopVisualizerWidget(QWidget):
         self._tray = tray
         self._tray_menu = menu
         self._tray_act_toggle_vis = act_vis
+        self._tray_act_fade_silence = act_fade_silence
         self._tray_act_eco = act_eco
         self._tray_act_ghost = act_ghost
         self._tray_act_fullscreen = act_fullscreen
@@ -554,17 +830,33 @@ class DesktopVisualizerWidget(QWidget):
     def _sync_tray_state(self) -> None:
         if self._tray is None:
             return
-        label = THEMES.get(self.renderer.theme_name, THEMES["cyan_mint"])["label"]
+        label = get_theme_label(self.renderer.theme_name)
         status_tags = []
         if self._click_through:
             status_tags.append("Ghost Mode")
         if self._fullscreen_hidden:
             status_tags.append("Fullscreen Paused")
         suffix = f" ({', '.join(status_tags)})" if status_tags else ""
-        self._tray.setIcon(make_tray_icon(self.renderer.theme_name))
+        stylesheet = self._active_menu_stylesheet()
+        self._tray.setIcon(self._make_active_tray_icon())
         self._tray.setToolTip(f"VoidHalo — {label}{suffix}")
         if self._tray_menu is not None:
-            self._tray_menu.setStyleSheet(build_menu_stylesheet(self.renderer.theme_name))
+            self._tray_menu.setStyleSheet(stylesheet)
+        for sub in self._tray_submenus:
+            sub.setStyleSheet(stylesheet)
+        for key, act in self._tray_theme_actions.items():
+            act.setChecked(self.renderer.theme_name == key)
+        cur_react = normalize_reactivity(self.config.get("reactivity", "balanced"))
+        for key, act in self._tray_reactivity_actions.items():
+            act.setChecked(cur_react == key)
+        if self._tray_opacity_menu is not None:
+            self._tray_opacity_menu.setTitle(f"Opacity ({int(round(self._user_opacity * 100))}%)")
+        for preset, act in self._tray_opacity_actions:
+            act.setChecked(abs(self._user_opacity - preset) < 0.015)
+        if self._tray_glow_menu is not None:
+            self._tray_glow_menu.setTitle(f"Glow Intensity ({self.renderer.glow_intensity:.1f}x)")
+        for preset, act in self._tray_glow_actions:
+            act.setChecked(abs(self.renderer.glow_intensity - preset) < 0.015)
         if self._tray_act_toggle_vis is not None:
             if self._user_hidden:
                 self._tray_act_toggle_vis.setText("Show VoidHalo")
@@ -572,6 +864,8 @@ class DesktopVisualizerWidget(QWidget):
                 self._tray_act_toggle_vis.setText("Hide VoidHalo (Paused: Fullscreen)")
             else:
                 self._tray_act_toggle_vis.setText("Hide VoidHalo" if self.isVisible() else "Show VoidHalo")
+        if self._tray_act_fade_silence is not None:
+            self._tray_act_fade_silence.setChecked(self._fade_on_silence)
         if self._tray_act_eco is not None:
             self._tray_act_eco.setChecked(int(self.config.get("fps", 60)) <= 35)
         if self._tray_act_ghost is not None:
@@ -591,6 +885,9 @@ class DesktopVisualizerWidget(QWidget):
     def raise_and_focus(self) -> None:
         self._user_hidden = False
         self._fullscreen_hidden = False
+        self._silence_elapsed = 0.0
+        self._fade_factor = 1.0
+        self._apply_effective_opacity()
         if not self.isVisible():
             self.show()
         self._apply_click_through_native()
@@ -923,6 +1220,38 @@ class DesktopVisualizerWidget(QWidget):
             return True
         return False
 
+    def _apply_effective_opacity(self, force: bool = False) -> float:
+        eff = compute_effective_opacity(self._user_opacity, self._fade_factor)
+        self._effective_opacity = eff
+        if force or abs(eff - self._applied_window_opacity) > 0.002:
+            self._applied_window_opacity = eff
+            if self.isVisible():
+                self.update()
+        return eff
+
+    def _step_silence_fade_state(self, dt: float) -> bool:
+        """Advance silence fade-out / fade-in and apply composed window opacity. Return True if settled."""
+        is_interactive = (
+            self._dragging
+            or self._is_scale_animating()
+            or self.renderer._drop_hover
+            or self.renderer._toast_timer > 0.0
+        )
+        is_truly_silent = self._last_frame.is_silent and self._last_frame.is_settled and not is_interactive
+        next_factor, next_elapsed, fade_settled = step_silence_fade(
+            self._fade_factor,
+            self._silence_elapsed,
+            dt,
+            is_silent=is_truly_silent,
+            enabled=self._fade_on_silence,
+            delay_sec=self._fade_delay_sec,
+            min_opacity=self._fade_min_opacity,
+        )
+        self._fade_factor = next_factor
+        self._silence_elapsed = next_elapsed
+        self._apply_effective_opacity()
+        return fade_settled
+
     def _on_tick(self) -> None:
         now = time.perf_counter()
         if self._start_time is None:
@@ -946,6 +1275,24 @@ class DesktopVisualizerWidget(QWidget):
                 or self._is_scale_animating()
             ):
                 self._wake_from_sleep()
+            elif self._fade_on_silence:
+                next_factor, next_elapsed, fade_settled = step_silence_fade(
+                    self._fade_factor,
+                    self._silence_elapsed,
+                    dt,
+                    is_silent=True,
+                    enabled=True,
+                    delay_sec=self._fade_delay_sec,
+                    min_opacity=self._fade_min_opacity,
+                )
+                self._silence_elapsed = next_elapsed
+                if not fade_settled or abs(next_factor - self._fade_factor) > 1e-4:
+                    self._fade_factor = next_factor
+                    self._apply_effective_opacity()
+                    if not fade_settled:
+                        self._wake_from_sleep()
+                self._finish_benchmark_if_due(now)
+                return
             else:
                 self._finish_benchmark_if_due(now)
                 return
@@ -953,11 +1300,13 @@ class DesktopVisualizerWidget(QWidget):
         scale_animating = self._step_scale_animation(dt)
         self._last_frame = self.audio.get_frame(dt, layout_mode=self.renderer.layout_mode)
         self.renderer.update(self._last_frame, dt)
+        fade_settled = self._step_silence_fade_state(dt)
         self.update()
 
         if (
             self._last_frame.is_settled
             and self.renderer.is_idle_ready()
+            and fade_settled
             and not self._dragging
             and not scale_animating
             and not self._is_scale_animating()
@@ -969,7 +1318,14 @@ class DesktopVisualizerWidget(QWidget):
     def paintEvent(self, event) -> None:
         t0 = time.perf_counter()
         painter = QPainter(self)
-        self.renderer.render(painter, self.width(), self.height(), self._last_frame)
+        self.renderer.render(
+            painter,
+            self.width(),
+            self.height(),
+            self._last_frame,
+            effective_opacity=self._effective_opacity,
+            click_through=self._click_through,
+        )
         painter.end()
         self._paint_ms_total += (time.perf_counter() - t0) * 1000.0
         self._frame_count += 1
@@ -1002,23 +1358,90 @@ class DesktopVisualizerWidget(QWidget):
         self.set_layout_mode(LAYOUT_MODES[(idx + 1) % len(LAYOUT_MODES)])
 
     def set_theme(self, theme_name: str) -> None:
-        key = str(theme_name).lower()
-        if key not in THEMES:
+        key = str(theme_name or "").strip().lower()
+        if key not in THEME_MENU_ORDER:
             return
-        if not self.renderer.set_theme(key):
-            return
-        self.config["theme"] = key
-        self.config.setdefault("palette", {})["spectrum"] = list(THEMES[key]["spectrum"])
+        if key == CUSTOM_THEME_KEY:
+            self.config["custom_theme"] = normalize_custom_theme(self.config.get("custom_theme"))
+            if not self.renderer.set_theme(CUSTOM_THEME_KEY, custom_theme=self.config["custom_theme"]):
+                return
+            self.config["theme"] = CUSTOM_THEME_KEY
+        else:
+            if not self.renderer.set_theme(key):
+                return
+            self.config["theme"] = key
+            self.config.setdefault("palette", {})["spectrum"] = list(THEMES[key]["spectrum"])
         save_config(self.config_path, self.config)
-        self.renderer.show_toast(f"Theme: {THEMES[key]['label']}")
+        self.renderer.show_toast(f"Theme: {get_theme_label(key)}")
         self._sync_tray_state()
         self._wake_from_sleep()
         self.repaint()
 
+    def set_custom_theme(self, custom_theme: dict) -> dict[str, str]:
+        """Validate, persist, and activate a custom hex theme without losing palette fields."""
+        normalized = self.renderer.set_custom_theme(custom_theme, activate=True)
+        self.config["custom_theme"] = dict(normalized)
+        self.config["theme"] = CUSTOM_THEME_KEY
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast("Theme: Custom")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        self.repaint()
+        return normalized
+
     def cycle_theme(self) -> None:
         cur = self.renderer.theme_name
-        idx = THEME_ORDER.index(cur) if cur in THEME_ORDER else 0
-        self.set_theme(THEME_ORDER[(idx + 1) % len(THEME_ORDER)])
+        idx = THEME_MENU_ORDER.index(cur) if cur in THEME_MENU_ORDER else 0
+        self.set_theme(THEME_MENU_ORDER[(idx + 1) % len(THEME_MENU_ORDER)])
+
+    def set_opacity(self, value: float) -> None:
+        clamped = clamp_opacity(value, self._user_opacity)
+        self._user_opacity = clamped
+        self.config["opacity"] = clamped
+        self._apply_effective_opacity(force=True)
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast(f"Opacity: {int(round(clamped * 100))}%")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.update()
+
+    def set_glow_intensity(self, value: float) -> None:
+        clamped = self.renderer.set_glow_intensity(value)
+        self.config["glow_intensity"] = clamped
+        save_config(self.config_path, self.config)
+        label = "Glow: Off" if clamped < 0.01 else f"Glow: {clamped:.1f}x"
+        self.renderer.show_toast(label)
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.repaint()
+
+    def set_reactivity(self, preset: str) -> None:
+        key = normalize_reactivity(preset)
+        self.config["reactivity"] = key
+        self.audio.update_params(reactivity=key)
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast(f"Reactivity: {REACTIVITY_PRESETS[key]['label']}")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.update()
+
+    def toggle_fade_on_silence(self, checked: Optional[bool] = None) -> None:
+        new_val = (not self._fade_on_silence) if checked is None else bool(checked)
+        self._fade_on_silence = new_val
+        self.config["fade_on_silence"] = new_val
+        self._silence_elapsed = 0.0
+        if not new_val:
+            self._fade_factor = 1.0
+            self._apply_effective_opacity(force=True)
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast("Fade on Silence: ON" if new_val else "Fade on Silence: OFF")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.update()
 
     def toggle_eco_fps(self) -> None:
         cur_fps = int(self.config.get("fps", 60))
@@ -1177,10 +1600,24 @@ class DesktopVisualizerWidget(QWidget):
             sensitivity=float(self.config.get("sensitivity", 1.0)),
             treble_tilt=float(self.config.get("treble_tilt", 0.48)),
             monstercat_smoothing=float(self.config.get("monstercat_smoothing", 1.55)),
+            reactivity=normalize_reactivity(self.config.get("reactivity", "balanced")),
         )
         self.renderer.apply_config(self.config)
         self._current_scale = float(self.renderer.scale)
         self._target_scale = float(self.renderer.scale)
+
+        self._user_opacity = clamp_opacity(self.config.get("opacity", 1.0))
+        self.config["opacity"] = self._user_opacity
+        self._fade_on_silence = bool(self.config.get("fade_on_silence", False))
+        self.config["fade_on_silence"] = self._fade_on_silence
+        self._fade_delay_sec = clamp_fade_delay(self.config.get("fade_delay_sec", 2.5))
+        self.config["fade_delay_sec"] = self._fade_delay_sec
+        self._fade_min_opacity = clamp_fade_min_opacity(self.config.get("fade_min_opacity", 0.0))
+        self.config["fade_min_opacity"] = self._fade_min_opacity
+        if not self._fade_on_silence:
+            self._fade_factor = 1.0
+            self._silence_elapsed = 0.0
+        self._apply_effective_opacity(force=True)
 
         new_size = self.renderer.window_size
         cfg_x = self.config.get("window_x")
@@ -1345,7 +1782,7 @@ class DesktopVisualizerWidget(QWidget):
         event.ignore()
 
     def _open_context_menu(self, global_pos: QPoint) -> None:
-        stylesheet = build_menu_stylesheet(self.renderer.theme_name)
+        stylesheet = self._active_menu_stylesheet()
         menu = QMenu(self)
         menu.setStyleSheet(stylesheet)
 
@@ -1372,13 +1809,13 @@ class DesktopVisualizerWidget(QWidget):
             layout_menu.addAction(act)
         menu.addMenu(layout_menu)
 
-        # Theme presets submenu (6 curated neon palettes)
+        # Theme presets submenu (6 curated neon palettes + Custom)
         theme_menu = QMenu("Theme  [C]", menu)
         theme_menu.setStyleSheet(stylesheet)
         theme_group = QActionGroup(theme_menu)
         theme_group.setExclusive(True)
-        for key in THEME_ORDER:
-            act = QAction(THEMES[key]["label"], theme_menu)
+        for key in THEME_MENU_ORDER:
+            act = QAction(get_theme_label(key), theme_menu)
             act.setCheckable(True)
             act.setChecked(self.renderer.theme_name == key)
             act.triggered.connect(lambda checked=False, k=key: self.set_theme(k))
@@ -1401,6 +1838,57 @@ class DesktopVisualizerWidget(QWidget):
             size_group.addAction(act)
             size_menu.addAction(act)
         menu.addMenu(size_menu)
+
+        menu.addSeparator()
+
+        # Reactivity presets submenu
+        react_menu = QMenu("Reactivity", menu)
+        react_menu.setStyleSheet(stylesheet)
+        react_group = QActionGroup(react_menu)
+        react_group.setExclusive(True)
+        cur_react = normalize_reactivity(self.config.get("reactivity", "balanced"))
+        for key in REACTIVITY_ORDER:
+            act = QAction(str(REACTIVITY_PRESETS[key]["label"]), react_menu)
+            act.setCheckable(True)
+            act.setChecked(cur_react == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_reactivity(k))
+            react_group.addAction(act)
+            react_menu.addAction(act)
+        menu.addMenu(react_menu)
+
+        # Opacity presets submenu
+        opacity_menu = QMenu(f"Opacity ({int(round(self._user_opacity * 100))}%)", menu)
+        opacity_menu.setStyleSheet(stylesheet)
+        opacity_group = QActionGroup(opacity_menu)
+        opacity_group.setExclusive(True)
+        for label, preset in OPACITY_PRESETS:
+            act = QAction(label, opacity_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(self._user_opacity - preset) < 0.015)
+            act.triggered.connect(lambda checked=False, val=preset: self.set_opacity(val))
+            opacity_group.addAction(act)
+            opacity_menu.addAction(act)
+        menu.addMenu(opacity_menu)
+
+        # Glow Intensity presets submenu
+        glow_menu = QMenu(f"Glow Intensity ({self.renderer.glow_intensity:.1f}x)", menu)
+        glow_menu.setStyleSheet(stylesheet)
+        glow_group = QActionGroup(glow_menu)
+        glow_group.setExclusive(True)
+        for label, preset in GLOW_PRESETS:
+            act = QAction(label, glow_menu)
+            act.setCheckable(True)
+            act.setChecked(abs(self.renderer.glow_intensity - preset) < 0.015)
+            act.triggered.connect(lambda checked=False, val=preset: self.set_glow_intensity(val))
+            glow_group.addAction(act)
+            glow_menu.addAction(act)
+        menu.addMenu(glow_menu)
+
+        act_fade_silence = QAction("Fade Out on Silence", menu)
+        act_fade_silence.setCheckable(True)
+        act_fade_silence.setChecked(self._fade_on_silence)
+        act_fade_silence.triggered.connect(self.toggle_fade_on_silence)
+        menu.addAction(act_fade_silence)
 
         menu.addSeparator()
 
@@ -1529,7 +2017,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--fps", type=int, choices=(30, 60), default=None, help="Override FPS cap for this run")
     parser.add_argument("--scale", type=float, default=None, help="Override scale (0.5..2.5) for this run")
     parser.add_argument("--halo", action="store_true", default=None, help="Enable transparent hollow halo mode for this run")
-    parser.add_argument("--theme", choices=THEME_ORDER, default=None, help="Override theme preset for this run")
+    parser.add_argument("--theme", choices=THEME_MENU_ORDER, default=None, help="Override theme preset for this run")
     parser.add_argument("--allow-multiple", action="store_true", help="Bypass single-instance guard (for tests/benchmarks)")
     parser.add_argument("--instance-key", type=str, default=SINGLE_INSTANCE_KEY, help="Custom single-instance IPC key")
     parser.add_argument("--benchmark", type=float, default=0.0, help="Run for N seconds, print FPS/CPU metrics, then exit")

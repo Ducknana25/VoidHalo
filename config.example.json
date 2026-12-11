@@ -13,6 +13,12 @@
   "click_through": false,
   "fullscreen_auto_hide": true,
   "start_with_windows": false,
+  "opacity": 1.0,
+  "glow_intensity": 1.0,
+  "fade_on_silence": false,
+  "fade_delay_sec": 2.5,
+  "fade_min_opacity": 0.0,
+  "reactivity": "balanced",
   "sensitivity": 1.0,
   "base_radius": 108,
   "max_wave_height": 135,
@@ -24,8 +30,15 @@
   "monstercat_smoothing": 1.55,
   "shake_strength": 6.0,
   "particle_count": 95,
-  "glow_intensity": 1.0,
   "icon_path": "",
+  "custom_theme": {
+    "base": "#1B1035",
+    "primary": "#7C3AED",
+    "glow": "#06B6D4",
+    "secondary": "#38BDF8",
+    "accent": "#F0ABFC",
+    "core": "#090B10"
+  },
   "palette": {
     "core_obsidian": "#090B10",
     "spectrum": [

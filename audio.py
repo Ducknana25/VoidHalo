@@ -21,6 +21,59 @@ except ImportError:  # pragma: no cover - surfaced clearly at runtime
 
 LAYOUT_MODES = ("mirrored", "stereo_split", "sweep_360", "orbit", "oscilloscope")
 
+REACTIVITY_ORDER = ("snappy", "balanced", "smooth")
+
+REACTIVITY_PRESETS: dict[str, dict[str, float | str]] = {
+    "snappy": {
+        "label": "Snappy",
+        "attack_rate": 46.0,
+        "decay_rate": 16.5,
+        "bass_attack_rate": 52.0,
+        "bass_decay_rate": 18.0,
+        "kick_decay_rate": 24.0,
+        "wave_smooth_rate": 48.0,
+        "ema_rate": 0.72,
+        "peak_release_rate": 0.85,
+        "silence_bar_decay": 16.0,
+        "silence_bass_decay": 19.0,
+    },
+    "balanced": {
+        "label": "Balanced",
+        "attack_rate": 28.0,
+        "decay_rate": 9.5,
+        "bass_attack_rate": 36.0,
+        "bass_decay_rate": 11.5,
+        "kick_decay_rate": 16.5,
+        "wave_smooth_rate": 34.0,
+        "ema_rate": 0.45,
+        "peak_release_rate": 0.55,
+        "silence_bar_decay": 11.0,
+        "silence_bass_decay": 14.0,
+    },
+    "smooth": {
+        "label": "Smooth",
+        "attack_rate": 15.0,
+        "decay_rate": 5.2,
+        "bass_attack_rate": 20.0,
+        "bass_decay_rate": 6.8,
+        "kick_decay_rate": 10.5,
+        "wave_smooth_rate": 20.0,
+        "ema_rate": 0.28,
+        "peak_release_rate": 0.35,
+        "silence_bar_decay": 7.5,
+        "silence_bass_decay": 9.5,
+    },
+}
+
+
+def normalize_reactivity(value: object, default: str = "balanced") -> str:
+    """Validate and normalize a reactivity preset name to snappy/balanced/smooth."""
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in REACTIVITY_PRESETS:
+            return key
+    return default if default in REACTIVITY_PRESETS else "balanced"
+
 
 def extract_channels(raw: np.ndarray, channels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Safely downmix/split 1-ch (mono BT), 2-ch (stereo), or >2-ch (5.1/7.1 surround) buffers."""
@@ -228,6 +281,7 @@ class SpectrumProcessor:
         treble_tilt: float = 0.48,
         monstercat_smoothing: float = 1.55,
         sensitivity: float = 1.0,
+        reactivity: str = "balanced",
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate))
         self.fft_size = int(fft_size)
@@ -239,6 +293,8 @@ class SpectrumProcessor:
         self.treble_tilt = float(treble_tilt)
         self.monstercat_smoothing = float(monstercat_smoothing)
         self.sensitivity = float(sensitivity)
+        self.reactivity: str = "balanced"
+        self._apply_reactivity_preset(reactivity)
 
         self._window = np.hanning(self.fft_size).astype(np.float32)
         self._win_norm = float(np.sum(self._window)) * 0.5
@@ -396,11 +452,27 @@ class SpectrumProcessor:
         k = np.exp(-0.5 * (x / 1.15) ** 2)
         return (k / np.sum(k)).astype(np.float32)
 
+    def _apply_reactivity_preset(self, reactivity: object) -> None:
+        key = normalize_reactivity(reactivity)
+        preset = REACTIVITY_PRESETS[key]
+        self.reactivity = key
+        self._attack_rate = float(preset["attack_rate"])
+        self._decay_rate = float(preset["decay_rate"])
+        self._bass_attack_rate = float(preset["bass_attack_rate"])
+        self._bass_decay_rate = float(preset["bass_decay_rate"])
+        self._kick_decay_rate = float(preset["kick_decay_rate"])
+        self._wave_smooth_rate = float(preset["wave_smooth_rate"])
+        self._ema_rate = float(preset["ema_rate"])
+        self._peak_release_rate = float(preset["peak_release_rate"])
+        self._silence_bar_decay = float(preset["silence_bar_decay"])
+        self._silence_bass_decay = float(preset["silence_bass_decay"])
+
     def update_params(
         self,
         sensitivity: Optional[float] = None,
         treble_tilt: Optional[float] = None,
         monstercat_smoothing: Optional[float] = None,
+        reactivity: Optional[str] = None,
     ) -> None:
         if sensitivity is not None:
             self.sensitivity = max(0.2, min(4.0, float(sensitivity)))
@@ -410,6 +482,8 @@ class SpectrumProcessor:
             self._full_tilt = self._build_tilt_curve(self._full_binner["centers"], self.treble_tilt)
         if monstercat_smoothing is not None:
             self.monstercat_smoothing = max(1.0, float(monstercat_smoothing))
+        if reactivity is not None:
+            self._apply_reactivity_preset(reactivity)
 
     def _apply_monstercat(self, bars: np.ndarray, circular: bool = False) -> np.ndarray:
         """Vectorized Monstercat neighbor lift (3-tap fast pass) + Gaussian spatial polish."""
@@ -481,13 +555,13 @@ class SpectrumProcessor:
         norm[-k:] = blended[::-1] * 0.25 + tail * 0.75
 
         # Gentle temporal smoothing to eliminate high-frequency harshness while keeping snap
-        alpha = np.float32(1.0 - math.exp(-dt * 34.0))
+        alpha = np.float32(1.0 - math.exp(-dt * self._wave_smooth_rate))
         self._smooth_wave += (norm - self._smooth_wave) * alpha
         return self._smooth_wave
 
     def _decay_to_silence(self, dt: float, layout_mode: str) -> AudioFrame:
-        bar_decay = np.float32(math.exp(-dt * 11.0))
-        bass_decay = math.exp(-dt * 14.0)
+        bar_decay = np.float32(math.exp(-dt * self._silence_bar_decay))
+        bass_decay = math.exp(-dt * self._silence_bass_decay)
 
         for arr in (self._smooth_mono, self._smooth_left, self._smooth_right, self._smooth_sweep):
             arr *= bar_decay
@@ -561,9 +635,9 @@ class SpectrumProcessor:
         norm_bass = float(math.tanh(norm_bass * 1.1))
 
         if norm_bass > self._smooth_bass:
-            self._smooth_bass += (norm_bass - self._smooth_bass) * (1.0 - math.exp(-dt * 36.0))
+            self._smooth_bass += (norm_bass - self._smooth_bass) * (1.0 - math.exp(-dt * self._bass_attack_rate))
         else:
-            self._smooth_bass *= math.exp(-dt * 11.5)
+            self._smooth_bass *= math.exp(-dt * self._bass_decay_rate)
 
         self._bass_baseline += (norm_bass - self._bass_baseline) * (1.0 - math.exp(-dt * 2.4))
         transient = max(0.0, (norm_bass - self._bass_baseline * 1.08) * 2.4)
@@ -574,11 +648,11 @@ class SpectrumProcessor:
         if transient > self._kick_hit:
             self._kick_hit = transient
         else:
-            self._kick_hit *= math.exp(-dt * 16.5)
+            self._kick_hit *= math.exp(-dt * self._kick_decay_rate)
 
     def _smooth_temporal(self, target: np.ndarray, state: np.ndarray, dt: float) -> None:
-        attack_k = np.float32(1.0 - math.exp(-dt * 28.0))
-        decay_k = np.float32(1.0 - math.exp(-dt * 9.5))
+        attack_k = np.float32(1.0 - math.exp(-dt * self._attack_rate))
+        decay_k = np.float32(1.0 - math.exp(-dt * self._decay_rate))
         diff = target - state
         state += np.where(diff > 0.0, diff * attack_k, diff * decay_k)
         np.clip(state, 0.0, 1.0, out=state)
@@ -640,9 +714,9 @@ class SpectrumProcessor:
             combined = np.maximum(tilted_l, tilted_r)
 
             frame_peak = max(float(np.percentile(combined, 94)), float(combined.max()) * 0.85, 1e-5)
-            p_rate = 12.0 if frame_peak > self._global_peak else 0.55
+            p_rate = 12.0 if frame_peak > self._global_peak else self._peak_release_rate
             self._global_peak = max(0.015, self._global_peak + (frame_peak - self._global_peak) * (1.0 - math.exp(-dt * p_rate)))
-            self._half_ema += (0.5 * (tilted_l + tilted_r) - self._half_ema) * np.float32(1.0 - math.exp(-dt * 0.45))
+            self._half_ema += (0.5 * (tilted_l + tilted_r) - self._half_ema) * np.float32(1.0 - math.exp(-dt * self._ema_rate))
 
             per_band_ref = np.maximum(self._half_ema * 1.85, self._global_peak * 0.22)
             norm_ref = np.maximum(0.44 * self._global_peak + 0.56 * per_band_ref, 1e-5)
@@ -658,9 +732,9 @@ class SpectrumProcessor:
         elif layout_mode in ("sweep_360", "orbit"):
             tilted = self._bin_spectrum(spec_mono, self._full_binner) * self._full_tilt
             frame_peak = max(float(np.percentile(tilted, 94)), float(tilted.max()) * 0.85, 1e-5)
-            p_rate = 12.0 if frame_peak > self._sweep_peak else 0.55
+            p_rate = 12.0 if frame_peak > self._sweep_peak else self._peak_release_rate
             self._sweep_peak = max(0.015, self._sweep_peak + (frame_peak - self._sweep_peak) * (1.0 - math.exp(-dt * p_rate)))
-            self._full_ema += (tilted - self._full_ema) * np.float32(1.0 - math.exp(-dt * 0.45))
+            self._full_ema += (tilted - self._full_ema) * np.float32(1.0 - math.exp(-dt * self._ema_rate))
 
             per_band_ref = np.maximum(self._full_ema * 1.85, self._sweep_peak * 0.22)
             norm_ref = np.maximum(0.44 * self._sweep_peak + 0.56 * per_band_ref, 1e-5)
@@ -685,7 +759,7 @@ class SpectrumProcessor:
             # Keep mono_bins gently updated at low cost for subtle glow/overall energy
             tilted = self._bin_spectrum(spec_mono, self._half_binner) * self._half_tilt
             frame_peak = max(float(tilted.max()), 1e-5)
-            p_rate = 12.0 if frame_peak > self._global_peak else 0.55
+            p_rate = 12.0 if frame_peak > self._global_peak else self._peak_release_rate
             self._global_peak = max(0.015, self._global_peak + (frame_peak - self._global_peak) * (1.0 - math.exp(-dt * p_rate)))
             comp = np.tanh((tilted / self._global_peak) * np.float32(0.85 * self.sensitivity)).astype(np.float32)
             self._smooth_temporal(comp, self._smooth_mono, dt)
@@ -694,9 +768,9 @@ class SpectrumProcessor:
             # Default: "mirrored"
             tilted = self._bin_spectrum(spec_mono, self._half_binner) * self._half_tilt
             frame_peak = max(float(np.percentile(tilted, 94)), float(tilted.max()) * 0.85, 1e-5)
-            p_rate = 12.0 if frame_peak > self._global_peak else 0.55
+            p_rate = 12.0 if frame_peak > self._global_peak else self._peak_release_rate
             self._global_peak = max(0.015, self._global_peak + (frame_peak - self._global_peak) * (1.0 - math.exp(-dt * p_rate)))
-            self._half_ema += (tilted - self._half_ema) * np.float32(1.0 - math.exp(-dt * 0.45))
+            self._half_ema += (tilted - self._half_ema) * np.float32(1.0 - math.exp(-dt * self._ema_rate))
 
             per_band_ref = np.maximum(self._half_ema * 1.85, self._global_peak * 0.22)
             norm_ref = np.maximum(0.44 * self._global_peak + 0.56 * per_band_ref, 1e-5)
@@ -744,6 +818,7 @@ class LoopbackAudio:
         treble_tilt: float = 0.48,
         monstercat_smoothing: float = 1.55,
         sensitivity: float = 1.0,
+        reactivity: str = "balanced",
         endpoint_probe_factory: Optional[Callable[[], object]] = None,
     ) -> None:
         if pyaudio is None:
@@ -783,6 +858,7 @@ class LoopbackAudio:
             treble_tilt=treble_tilt,
             monstercat_smoothing=monstercat_smoothing,
             sensitivity=sensitivity,
+            reactivity=reactivity,
         )
 
         # Open initial default WASAPI loopback stream (do not crash if temporarily unavailable)
@@ -993,12 +1069,14 @@ class LoopbackAudio:
         sensitivity: Optional[float] = None,
         treble_tilt: Optional[float] = None,
         monstercat_smoothing: Optional[float] = None,
+        reactivity: Optional[str] = None,
     ) -> None:
         with self._lock:
             self.processor.update_params(
                 sensitivity=sensitivity,
                 treble_tilt=treble_tilt,
                 monstercat_smoothing=monstercat_smoothing,
+                reactivity=reactivity,
             )
 
     def get_frame(self, dt: float, layout_mode: str = "mirrored") -> AudioFrame:

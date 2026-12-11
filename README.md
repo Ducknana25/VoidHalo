@@ -10,8 +10,9 @@ Transparent circular desktop audio visualizer for Windows 10/11. Captures system
 
 - **Hollow Halo / Solid Core (`H`):** Frame your wallpaper inside a transparent neon ring, or drop any image onto the center disc.
 - **Styles & Layouts (`M` / `L`):** Filled Wave or Gradient Bars across 5 layouts (Mirrored, L/R Stereo Split, 360 Flow, Orbit, Oscilloscope).
-- **6 Color Themes (`C`):** Cyan-Mint, Abyss Violet, Crimson Ember, Sakura Neon, Amber Espresso, Monochrome Ice.
-- **Low CPU:** Sleeps automatically when audio stops (<1% idle CPU), plus a 30 FPS Eco Mode and System Tray controls.
+- **6 Curated Themes + Custom Hex (`C`):** Cyan-Mint, Abyss Violet, Crimson Ember, Sakura Neon, Amber Espresso, Monochrome Ice, plus `"theme": "custom"` hex palettes (syncs with the System Tray icon).
+- **Visual & Audio Feel Tuning:** Adjustable Opacity (`20%`–`100%`), Glow Intensity (`Off` / `Subtle` / `Normal` / `Vibrant`), Reactivity presets (`Snappy` / `Balanced` / `Smooth`), and optional Fade-Out on Silence.
+- **Windows Integration & Low CPU:** Sleeps automatically when audio stops (<1% idle CPU), 30 FPS Eco Mode, Ghost Mode (Click-Through), Fullscreen Auto-Hide / Pause, Start with Windows, and Off-Screen Monitor Guard.
 
 <details>
 <summary><strong>Preview all 6 color themes</strong></summary>
@@ -49,6 +50,6 @@ Requires **Python 3.10+**.
 | Right-Click / Tray | Full menu, Eco Mode, Hide/Show, Quit |
 | `R` / `Esc` | Reload `config.json` / Quit |
 
-Settings auto-save to a local `config.json` (created on first run from `config.example.json`).
+Settings auto-save to a local `config.json` (created on first run from `config.example.json`). See **[CONFIG.md](CONFIG.md)** for the full configuration reference, reactivity presets, and copy-pasteable custom hex theme examples.
 
 Hope you guys enjoy my little project inspired by cava and NCS's visualizer

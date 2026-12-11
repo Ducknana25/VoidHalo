@@ -171,15 +171,20 @@ def clamp_scale(value: float) -> float:
     return round(max(SCALE_MIN, min(SCALE_MAX, float(value))), 2)
 
 
+def clamp_scale_continuous(value: float) -> float:
+    return max(SCALE_MIN, min(SCALE_MAX, float(value)))
+
+
 def compute_scaled_window_size(
     raw_window_size: int,
     raw_base_radius: float,
     raw_max_wave_height: float,
     raw_shake_strength: float,
     scale: float,
+    quantize: bool = False,
 ) -> int:
     """Compute an even window dimension that guarantees zero wave/bloom clipping at any scale."""
-    s = clamp_scale(scale)
+    s = clamp_scale(scale) if quantize else clamp_scale_continuous(scale)
     scaled_r = raw_base_radius * s
     scaled_wave = raw_max_wave_height * s
     scaled_shake = raw_shake_strength * s
@@ -358,9 +363,9 @@ class CircularVisualizerRenderer:
         self._rebuild_disc_sprite()
         self._sync_particle_pool()
 
-    def set_scale(self, new_scale: float, rebuild_caches: bool = False) -> int:
-        """Proportionally scale all geometry; defer expensive pixmap rebuilds during rapid scrolling."""
-        clamped = clamp_scale(new_scale)
+    def set_scale(self, new_scale: float, rebuild_caches: bool = False, quantize: bool = True) -> int:
+        """Proportionally scale all geometry; defer expensive pixmap rebuilds during smooth transitions."""
+        clamped = clamp_scale(new_scale) if quantize else clamp_scale_continuous(new_scale)
         old_scale = self.scale
         ratio = clamped / max(1e-4, old_scale)
 
@@ -371,6 +376,7 @@ class CircularVisualizerRenderer:
             self._raw_max_wave_height,
             self._raw_shake_strength,
             clamped,
+            quantize=quantize,
         )
         self.base_radius = self._raw_base_radius * clamped
         self.max_wave_height = self._raw_max_wave_height * clamped
@@ -972,7 +978,7 @@ class CircularVisualizerRenderer:
         # 3. Single pre-baked blit (hollow neon halo OR solid obsidian core + icon/inner rings)
         if self._disc_pixmap is not None:
             outer_r = r * (1.0 + self._disc_sprite_pad)
-            needs_smooth = abs(self._disc_built_scale - self.scale) > 0.02
+            needs_smooth = abs(self._disc_built_scale - self.scale) > 0.002
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, needs_smooth)
             painter.drawPixmap(

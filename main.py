@@ -30,11 +30,22 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon, QWidget
 
 from audio import AudioFrame, LAYOUT_MODES, LoopbackAudio, SpectrumProcessor
+from os_integration import (
+    SCALE_LERP_EPSILON,
+    ScreenRect,
+    StartupManager,
+    compute_anchored_geometry,
+    is_foreground_window_fullscreen_on_monitor,
+    lerp_scale_step,
+    set_window_click_through,
+    validate_window_position,
+)
 from renderer import (
     CircularVisualizerRenderer,
     THEMES,
     THEME_ORDER,
     clamp_scale,
+    compute_scaled_window_size,
     make_tray_icon,
 )
 
@@ -72,6 +83,9 @@ DEFAULT_CONFIG: dict = {
     "always_on_top": True,
     "lock_position": False,
     "transparent_center": False,
+    "click_through": False,
+    "fullscreen_auto_hide": True,
+    "start_with_windows": False,
     "sensitivity": 1.0,
     "base_radius": 108,
     "max_wave_height": 135,
@@ -150,6 +164,9 @@ def load_config(path: Path) -> dict:
                 for key, val in loaded.items():
                     if key == "palette" and isinstance(val, dict):
                         cfg["palette"].update(val)
+                    elif key in ("always_on_top", "lock_position", "transparent_center", "click_through", "fullscreen_auto_hide", "start_with_windows"):
+                        if val is not None:
+                            cfg[key] = bool(val)
                     else:
                         cfg[key] = val
         except Exception as exc:
@@ -303,6 +320,7 @@ class DesktopVisualizerWidget(QWidget):
     """Frameless, translucent per-pixel-alpha desktop audio visualizer with idle sleep."""
 
     IDLE_POLL_MS = 180  # ~5.5 Hz coarse wake poll when silent & settled (~0% CPU)
+    FULLSCREEN_POLL_MS = 500  # 2 Hz coarse foreground fullscreen check (<0.005% CPU)
 
     def __init__(
         self,
@@ -317,6 +335,8 @@ class DesktopVisualizerWidget(QWidget):
         override_halo: Optional[bool] = None,
         override_theme: Optional[str] = None,
         enable_tray: bool = True,
+        startup_manager: Optional[StartupManager] = None,
+        enable_fullscreen_monitor: Optional[bool] = None,
     ) -> None:
         super().__init__()
         self.config_path = config_path
@@ -339,6 +359,22 @@ class DesktopVisualizerWidget(QWidget):
         self._benchmark_seconds = max(0.0, float(benchmark_seconds))
         self._closed = False
         self._sleeping = False
+        self._user_hidden = False
+        self._fullscreen_hidden = False
+        self._click_through = False
+        self._fullscreen_auto_hide = bool(self.config.get("fullscreen_auto_hide", True))
+        self._startup_manager = (
+            startup_manager if startup_manager is not None else StartupManager(app_dir=APP_DIR)
+        )
+        self._enable_fullscreen_monitor = (
+            (self._benchmark_seconds <= 0.0)
+            if enable_fullscreen_monitor is None
+            else bool(enable_fullscreen_monitor)
+        )
+        self._connected_screens: list = []
+
+        # Reflect real Windows startup registry state on launch (read-only)
+        self.config["start_with_windows"] = self._startup_manager.is_enabled()
 
         # Drag state
         self._dragging = False
@@ -378,11 +414,22 @@ class DesktopVisualizerWidget(QWidget):
 
         # Renderer (initialized first so scaled window size guarantees zero bloom clipping)
         self.renderer = CircularVisualizerRenderer(self.config)
+        self._current_scale: float = float(self.renderer.scale)
+        self._target_scale: float = float(self.renderer.scale)
+        self._pending_immediate_save: bool = False
+
+        # Single atomic setGeometry() with Off-Screen Monitor Guard + floating-point center anchor
         size = self.renderer.window_size
-        self.resize(size, size)
-        self._restore_or_center_window()
-        self._anchor_cx: float = self.x() + self.width() * 0.5
-        self._anchor_cy: float = self.y() + self.height() * 0.5
+        saved_x = self.config.get("window_x")
+        saved_y = self.config.get("window_y")
+        init_x, init_y, was_recentered = self._validate_and_guard_position(saved_x, saved_y, size)
+        self.setGeometry(init_x, init_y, size, size)
+        self._anchor_cx: float = init_x + size * 0.5
+        self._anchor_cy: float = init_y + size * 0.5
+        if was_recentered and (saved_x is not None or saved_y is not None):
+            self.config["window_x"] = init_x
+            self.config["window_y"] = init_y
+            save_config(self.config_path, self.config)
 
         # Audio engine
         if self._demo_mode:
@@ -420,8 +467,30 @@ class DesktopVisualizerWidget(QWidget):
         self._tray_menu: Optional[QMenu] = None
         self._tray_act_toggle_vis: Optional[QAction] = None
         self._tray_act_eco: Optional[QAction] = None
+        self._tray_act_ghost: Optional[QAction] = None
+        self._tray_act_fullscreen: Optional[QAction] = None
+        self._tray_act_startup: Optional[QAction] = None
         if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
             self._init_system_tray()
+
+        # Ghost Mode (Click-Through): never trap user without a System Tray toggle
+        desired_ghost = bool(self.config.get("click_through", False))
+        if desired_ghost and self._tray is None:
+            desired_ghost = False
+            self.config["click_through"] = False
+        self._apply_click_through(desired_ghost)
+        self._sync_tray_state()
+
+        # Fullscreen Auto-Hide / Pause coarse monitor
+        self._fullscreen_timer = QTimer(self)
+        self._fullscreen_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._fullscreen_timer.setInterval(self.FULLSCREEN_POLL_MS)
+        self._fullscreen_timer.timeout.connect(self._check_fullscreen_state)
+        if self._enable_fullscreen_monitor and self._fullscreen_auto_hide:
+            self._fullscreen_timer.start()
+
+        # Monitor disconnect / resolution change guard
+        self._connect_screen_signals()
 
     def _init_system_tray(self) -> None:
         tray = QSystemTrayIcon(make_tray_icon(self.renderer.theme_name), self)
@@ -446,6 +515,26 @@ class DesktopVisualizerWidget(QWidget):
 
         menu.addSeparator()
 
+        act_ghost = QAction("Ghost Mode (Click-Through)", menu)
+        act_ghost.setCheckable(True)
+        act_ghost.setChecked(bool(self.config.get("click_through", False)))
+        act_ghost.triggered.connect(self.toggle_click_through)
+        menu.addAction(act_ghost)
+
+        act_fullscreen = QAction("Auto-Hide on Fullscreen", menu)
+        act_fullscreen.setCheckable(True)
+        act_fullscreen.setChecked(self._fullscreen_auto_hide)
+        act_fullscreen.triggered.connect(self.toggle_fullscreen_auto_hide)
+        menu.addAction(act_fullscreen)
+
+        act_startup = QAction("Start with Windows", menu)
+        act_startup.setCheckable(True)
+        act_startup.setChecked(bool(self.config.get("start_with_windows", False)))
+        act_startup.triggered.connect(self.toggle_start_with_windows)
+        menu.addAction(act_startup)
+
+        menu.addSeparator()
+
         act_quit = QAction("Quit VoidHalo", menu)
         act_quit.triggered.connect(self.close)
         menu.addAction(act_quit)
@@ -458,19 +547,39 @@ class DesktopVisualizerWidget(QWidget):
         self._tray_menu = menu
         self._tray_act_toggle_vis = act_vis
         self._tray_act_eco = act_eco
+        self._tray_act_ghost = act_ghost
+        self._tray_act_fullscreen = act_fullscreen
+        self._tray_act_startup = act_startup
 
     def _sync_tray_state(self) -> None:
         if self._tray is None:
             return
         label = THEMES.get(self.renderer.theme_name, THEMES["cyan_mint"])["label"]
+        status_tags = []
+        if self._click_through:
+            status_tags.append("Ghost Mode")
+        if self._fullscreen_hidden:
+            status_tags.append("Fullscreen Paused")
+        suffix = f" ({', '.join(status_tags)})" if status_tags else ""
         self._tray.setIcon(make_tray_icon(self.renderer.theme_name))
-        self._tray.setToolTip(f"VoidHalo — {label}")
+        self._tray.setToolTip(f"VoidHalo — {label}{suffix}")
         if self._tray_menu is not None:
             self._tray_menu.setStyleSheet(build_menu_stylesheet(self.renderer.theme_name))
         if self._tray_act_toggle_vis is not None:
-            self._tray_act_toggle_vis.setText("Hide VoidHalo" if self.isVisible() else "Show VoidHalo")
+            if self._user_hidden:
+                self._tray_act_toggle_vis.setText("Show VoidHalo")
+            elif self._fullscreen_hidden:
+                self._tray_act_toggle_vis.setText("Hide VoidHalo (Paused: Fullscreen)")
+            else:
+                self._tray_act_toggle_vis.setText("Hide VoidHalo" if self.isVisible() else "Show VoidHalo")
         if self._tray_act_eco is not None:
             self._tray_act_eco.setChecked(int(self.config.get("fps", 60)) <= 35)
+        if self._tray_act_ghost is not None:
+            self._tray_act_ghost.setChecked(self._click_through)
+        if self._tray_act_fullscreen is not None:
+            self._tray_act_fullscreen.setChecked(self._fullscreen_auto_hide)
+        if self._tray_act_startup is not None:
+            self._tray_act_startup.setChecked(bool(self.config.get("start_with_windows", False)))
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -480,51 +589,151 @@ class DesktopVisualizerWidget(QWidget):
             self.raise_and_focus()
 
     def raise_and_focus(self) -> None:
+        self._user_hidden = False
+        self._fullscreen_hidden = False
         if not self.isVisible():
             self.show()
+        self._apply_click_through_native()
         self.raise_()
-        self.activateWindow()
+        if not self._click_through:
+            self.activateWindow()
         self._wake_from_sleep()
         self.update()
         self._sync_tray_state()
 
     def toggle_visibility(self) -> None:
-        if self.isVisible():
+        if not self._user_hidden and (self.isVisible() or self._fullscreen_hidden):
+            self._user_hidden = True
             self.hide()
             self._enter_idle_sleep()
+            self._timer.stop()
         else:
-            self.raise_and_focus()
+            self._user_hidden = False
+            if not self._fullscreen_hidden:
+                self.raise_and_focus()
         self._sync_tray_state()
 
     def _apply_window_flags(self, always_on_top: bool, initial: bool = False) -> None:
         flags = Qt.WindowType.FramelessWindowHint
         if always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
-        pos = self.pos()
+        geom = self.geometry()
         self.setWindowFlags(flags)
         if not initial:
-            self.move(pos)
-            self.show()
-            self.activateWindow()
+            self.setGeometry(geom)
+            if not self._user_hidden and not self._fullscreen_hidden:
+                self.show()
+                if not self._click_through:
+                    self.activateWindow()
+            self._apply_click_through_native()
 
-    def _restore_or_center_window(self) -> None:
-        wx = self.config.get("window_x")
-        wy = self.config.get("window_y")
-        if isinstance(wx, (int, float)) and isinstance(wy, (int, float)):
-            self.move(int(wx), int(wy))
+    def _collect_monitor_rects(self) -> tuple[list[ScreenRect], Optional[ScreenRect]]:
+        monitors: list[ScreenRect] = []
+        for screen in QGuiApplication.screens():
+            g = screen.geometry()
+            monitors.append(ScreenRect(g.x(), g.y(), g.width(), g.height()))
+        primary = QGuiApplication.primaryScreen()
+        primary_avail: Optional[ScreenRect] = None
+        if primary is not None:
+            ag = primary.availableGeometry()
+            primary_avail = ScreenRect(ag.x(), ag.y(), ag.width(), ag.height())
+        return monitors, primary_avail
+
+    def _validate_and_guard_position(
+        self,
+        wx: Optional[float],
+        wy: Optional[float],
+        size: int,
+    ) -> tuple[int, int, bool]:
+        monitors, primary_avail = self._collect_monitor_rects()
+        return validate_window_position(wx, wy, size, monitors, primary_avail)
+
+    def _connect_screen_signals(self) -> None:
+        app = QGuiApplication.instance()
+        if app is None:
             return
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            geom = screen.availableGeometry()
-            x = geom.x() + (geom.width() - self.width()) // 2
-            y = geom.y() + (geom.height() - self.height()) // 2
-            self.move(x, y)
+        try:
+            app.screenAdded.connect(self._on_screens_changed)
+            app.screenRemoved.connect(self._on_screens_changed)
+            app.primaryScreenChanged.connect(self._on_screens_changed)
+        except Exception:
+            pass
+        self._attach_individual_screen_signals()
+
+    def _attach_individual_screen_signals(self) -> None:
+        for screen in QGuiApplication.screens():
+            if screen in self._connected_screens:
+                continue
+            try:
+                screen.geometryChanged.connect(self._on_screens_changed)
+                screen.availableGeometryChanged.connect(self._on_screens_changed)
+                self._connected_screens.append(screen)
+            except Exception:
+                pass
+
+    def _disconnect_screen_signals(self) -> None:
+        app = QGuiApplication.instance()
+        if app is not None:
+            for sig in (app.screenAdded, app.screenRemoved, app.primaryScreenChanged):
+                try:
+                    sig.disconnect(self._on_screens_changed)
+                except Exception:
+                    pass
+        for screen in list(self._connected_screens):
+            for sig_name in ("geometryChanged", "availableGeometryChanged"):
+                try:
+                    getattr(screen, sig_name).disconnect(self._on_screens_changed)
+                except Exception:
+                    pass
+        self._connected_screens.clear()
+
+    def _on_screens_changed(self, *_args) -> None:
+        if self._closed:
+            return
+        self._attach_individual_screen_signals()
+        self._enforce_monitor_bounds(save_if_moved=True, show_toast=True)
+
+    def _enforce_monitor_bounds(self, save_if_moved: bool = True, show_toast: bool = False) -> bool:
+        """Ensure the halo's center anchor stays on a connected monitor; recenter on primary if off-screen."""
+        size = max(1, self.width())
+        cur_x, cur_y, _, _ = compute_anchored_geometry(self._anchor_cx, self._anchor_cy, size)
+        new_x, new_y, was_recentered = self._validate_and_guard_position(cur_x, cur_y, size)
+        if not was_recentered:
+            return False
+        self.setGeometry(new_x, new_y, size, size)
+        self._anchor_cx = new_x + size * 0.5
+        self._anchor_cy = new_y + size * 0.5
+        self.config["window_x"] = new_x
+        self.config["window_y"] = new_y
+        if save_if_moved:
+            save_config(self.config_path, self.config)
+        if show_toast:
+            self.renderer.show_toast("Recentered on Primary Monitor")
+            if self.isVisible() and not self._fullscreen_hidden and not self._user_hidden:
+                self._wake_from_sleep()
+                self.update()
+        return True
+
+    def _apply_click_through_native(self) -> None:
+        if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created) or self.isVisible():
+            set_window_click_through(int(self.winId()), self._click_through)
+
+    def _apply_click_through(self, enabled: bool) -> None:
+        self._click_through = bool(enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        self._apply_click_through_native()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_click_through_native()
 
     def _apply_active_timer(self) -> None:
         fps = max(24, min(144, int(self.config.get("fps", 60))))
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(max(6, int(round(1000.0 / fps))))
         self._sleeping = False
+        if not self._timer.isActive() and not self._closed:
+            self._timer.start()
 
     def _enter_idle_sleep(self) -> None:
         if self._sleeping:
@@ -534,7 +743,9 @@ class DesktopVisualizerWidget(QWidget):
         self._timer.setInterval(self.IDLE_POLL_MS)
 
     def _wake_from_sleep(self) -> None:
-        if not self._sleeping:
+        if self._fullscreen_hidden or self._user_hidden or self._closed:
+            return
+        if not self._sleeping and self._timer.isActive():
             return
         self._last_tick = time.perf_counter()
         self._apply_active_timer()
@@ -554,38 +765,144 @@ class DesktopVisualizerWidget(QWidget):
 
     def _flush_scale_save(self) -> None:
         self._scale_save_timer.stop()
+        if self._is_scale_animating():
+            target_size = compute_scaled_window_size(
+                self.renderer._raw_window_size,
+                self.renderer._raw_base_radius,
+                self.renderer._raw_max_wave_height,
+                self.renderer._raw_shake_strength,
+                self._target_scale,
+                quantize=True,
+            )
+            tx, ty, _, _ = compute_anchored_geometry(self._anchor_cx, self._anchor_cy, target_size)
+            self.config["window_x"] = tx
+            self.config["window_y"] = ty
+        self.config["scale"] = self._target_scale
         save_config(self.config_path, self.config)
+
+    def _is_scale_animating(self) -> bool:
+        return abs(self._target_scale - self._current_scale) > SCALE_LERP_EPSILON
+
+    def _apply_scale_geometry(
+        self,
+        scale_value: float,
+        rebuild_caches: bool = False,
+        quantize: bool = False,
+    ) -> None:
+        """Apply renderer scale and a single atomic setGeometry() locked to floating-point center anchor."""
+        new_size = self.renderer.set_scale(
+            scale_value,
+            rebuild_caches=rebuild_caches,
+            quantize=quantize,
+        )
+        self._current_scale = float(self.renderer.scale)
+        new_x, new_y, new_w, new_h = compute_anchored_geometry(
+            self._anchor_cx,
+            self._anchor_cy,
+            new_size,
+        )
+        if (
+            self.x() != new_x
+            or self.y() != new_y
+            or self.width() != new_w
+            or self.height() != new_h
+        ):
+            self.setGeometry(new_x, new_y, new_w, new_h)
+        self.config["window_x"] = new_x
+        self.config["window_y"] = new_y
+
+    def _step_scale_animation(self, dt: float) -> bool:
+        """Advance smooth lerped scale transition; return True if a transition step ran."""
+        if not self._is_scale_animating():
+            return False
+        next_scale, settled = lerp_scale_step(self._current_scale, self._target_scale, dt)
+        if settled:
+            self._apply_scale_geometry(self._target_scale, rebuild_caches=False, quantize=True)
+            self._scale_cache_timer.start()
+            if self._pending_immediate_save:
+                self._pending_immediate_save = False
+                self._flush_scale_save()
+            else:
+                self._scale_save_timer.start()
+        else:
+            self._apply_scale_geometry(next_scale, rebuild_caches=False, quantize=False)
+        return True
 
     def set_scale(
         self,
         new_scale: float,
         immediate_cache: bool = False,
         immediate_save: bool = False,
+        immediate: bool = False,
     ) -> None:
-        """Resize widget symmetrically around its fixed screen center anchor."""
+        """Smoothly (or immediately) resize widget around its fixed floating-point screen center anchor."""
         clamped = clamp_scale(new_scale)
+        self._target_scale = clamped
         self.config["scale"] = clamped
-        new_size = self.renderer.set_scale(clamped, rebuild_caches=immediate_cache)
-
-        new_x = int(round(self._anchor_cx - new_size * 0.5))
-        new_y = int(round(self._anchor_cy - new_size * 0.5))
-        self.setGeometry(new_x, new_y, new_size, new_size)
-        self.config["window_x"] = new_x
-        self.config["window_y"] = new_y
-
         self.renderer.show_toast(f"Size: {clamped:.2f}x")
-        if immediate_cache:
-            self._scale_cache_timer.stop()
-        else:
-            self._scale_cache_timer.start()
 
-        if immediate_save:
-            self._flush_scale_save()
+        if immediate or abs(self._target_scale - self._current_scale) <= SCALE_LERP_EPSILON:
+            self._pending_immediate_save = False
+            self._apply_scale_geometry(clamped, rebuild_caches=immediate_cache, quantize=True)
+            if immediate_cache:
+                self._scale_cache_timer.stop()
+            else:
+                self._scale_cache_timer.start()
+            if immediate_save:
+                self._flush_scale_save()
+            else:
+                self._scale_save_timer.start()
         else:
-            self._scale_save_timer.start()
+            # Keep smooth lerp active across ticks; defer native-res cache rebuild until settled
+            self._scale_cache_timer.stop()
+            self._pending_immediate_save = bool(immediate_save)
+            if immediate_save:
+                self._scale_save_timer.stop()
+            else:
+                self._scale_save_timer.start()
 
         self._wake_from_sleep()
         self.update()
+
+    def _detect_fullscreen_on_monitor(self) -> bool:
+        if not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            return False
+        return is_foreground_window_fullscreen_on_monitor(int(self.winId()))
+
+    def _enter_fullscreen_pause(self) -> None:
+        if self._fullscreen_hidden:
+            return
+        self._fullscreen_hidden = True
+        self._dragging = False
+        self._sleeping = True
+        self._timer.stop()
+        if self.isVisible():
+            self.hide()
+        self._sync_tray_state()
+
+    def _exit_fullscreen_pause(self) -> None:
+        if not self._fullscreen_hidden:
+            return
+        self._fullscreen_hidden = False
+        if not self._user_hidden and not self._closed:
+            prev_no_act = self.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.show()
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, prev_no_act)
+            self._apply_click_through_native()
+            self._last_tick = time.perf_counter()
+            self._apply_active_timer()
+            self.update()
+        self._sync_tray_state()
+
+    def _check_fullscreen_state(self) -> None:
+        if self._closed or not self._fullscreen_auto_hide:
+            return
+        is_fs = self._detect_fullscreen_on_monitor()
+        if is_fs and not self._fullscreen_hidden:
+            self._enter_fullscreen_pause()
+        elif not is_fs and self._fullscreen_hidden:
+            self._exit_fullscreen_pause()
 
     def _finish_benchmark_if_due(self, now: float) -> bool:
         if self._benchmark_seconds > 0.0 and self._start_time is not None and (now - self._start_time) >= self._benchmark_seconds:
@@ -616,24 +933,35 @@ class DesktopVisualizerWidget(QWidget):
             dt = now - self._last_tick
         self._last_tick = now
 
-        # Idle sleep fast-path: skip FFT + particle math + QPainter completely (~0% CPU)
-        if not self.isVisible():
+        # Idle sleep / fullscreen pause fast-path: skip FFT + particle math + QPainter (~0% CPU)
+        if self._fullscreen_hidden or self._user_hidden or not self.isVisible():
             self._enter_idle_sleep()
             self._finish_benchmark_if_due(now)
             return
 
         if self._sleeping:
-            if self.audio.has_recent_audio() or not self.renderer.is_idle_ready():
+            if (
+                self.audio.has_recent_audio()
+                or not self.renderer.is_idle_ready()
+                or self._is_scale_animating()
+            ):
                 self._wake_from_sleep()
             else:
                 self._finish_benchmark_if_due(now)
                 return
 
+        scale_animating = self._step_scale_animation(dt)
         self._last_frame = self.audio.get_frame(dt, layout_mode=self.renderer.layout_mode)
         self.renderer.update(self._last_frame, dt)
         self.update()
 
-        if self._last_frame.is_settled and self.renderer.is_idle_ready() and not self._dragging:
+        if (
+            self._last_frame.is_settled
+            and self.renderer.is_idle_ready()
+            and not self._dragging
+            and not scale_animating
+            and not self._is_scale_animating()
+        ):
             self._enter_idle_sleep()
 
         self._finish_benchmark_if_due(now)
@@ -723,6 +1051,67 @@ class DesktopVisualizerWidget(QWidget):
         self.repaint()
         save_config(self.config_path, self.config)
 
+    def toggle_click_through(self, checked: Optional[bool] = None) -> None:
+        new_val = (not self._click_through) if checked is None else bool(checked)
+        if new_val and self._tray is None:
+            self.renderer.show_toast("Ghost Mode requires System Tray")
+            self._sync_tray_state()
+            self._wake_from_sleep()
+            self.update()
+            return
+        self._apply_click_through(new_val)
+        if self._click_through:
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.config["click_through"] = self._click_through
+        save_config(self.config_path, self.config)
+        self.renderer.show_toast(
+            "Ghost Mode: ON (Tray to disable)" if self._click_through else "Ghost Mode: OFF"
+        )
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.repaint()
+
+    def toggle_fullscreen_auto_hide(self, checked: Optional[bool] = None) -> None:
+        new_val = (not self._fullscreen_auto_hide) if checked is None else bool(checked)
+        self._fullscreen_auto_hide = new_val
+        self.config["fullscreen_auto_hide"] = new_val
+        save_config(self.config_path, self.config)
+        if new_val:
+            if self._enable_fullscreen_monitor:
+                self._fullscreen_timer.start()
+                self._check_fullscreen_state()
+        else:
+            self._fullscreen_timer.stop()
+            if self._fullscreen_hidden:
+                self._exit_fullscreen_pause()
+        self.renderer.show_toast(
+            "Fullscreen Auto-Hide: ON" if new_val else "Fullscreen Auto-Hide: OFF"
+        )
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.update()
+
+    def toggle_start_with_windows(self, checked: Optional[bool] = None) -> None:
+        current = self._startup_manager.is_enabled()
+        desired = (not current) if checked is None else bool(checked)
+        ok = self._startup_manager.set_enabled(desired)
+        actual = self._startup_manager.is_enabled()
+        self.config["start_with_windows"] = actual
+        save_config(self.config_path, self.config)
+        if ok and actual == desired:
+            self.renderer.show_toast(
+                "Start with Windows: ON" if actual else "Start with Windows: OFF"
+            )
+        else:
+            self.renderer.show_toast("Start with Windows failed")
+        self._sync_tray_state()
+        self._wake_from_sleep()
+        if self.isVisible():
+            self.update()
+
     def toggle_transparent_center(self) -> None:
         new_val = not bool(self.config.get("transparent_center", False))
         self.config["transparent_center"] = new_val
@@ -779,8 +1168,10 @@ class DesktopVisualizerWidget(QWidget):
         prev_top = bool(self.config.get("always_on_top", True))
         self._scale_cache_timer.stop()
         self._scale_save_timer.stop()
+        self._pending_immediate_save = False
         self.config = load_config(self.config_path)
         self.config["scale"] = clamp_scale(self.config.get("scale", 1.0))
+        self.config["start_with_windows"] = self._startup_manager.is_enabled()
 
         self.audio.update_params(
             sensitivity=float(self.config.get("sensitivity", 1.0)),
@@ -788,18 +1179,45 @@ class DesktopVisualizerWidget(QWidget):
             monstercat_smoothing=float(self.config.get("monstercat_smoothing", 1.55)),
         )
         self.renderer.apply_config(self.config)
+        self._current_scale = float(self.renderer.scale)
+        self._target_scale = float(self.renderer.scale)
 
         new_size = self.renderer.window_size
-        if new_size != self.width():
-            new_x = int(round(self._anchor_cx - new_size * 0.5))
-            new_y = int(round(self._anchor_cy - new_size * 0.5))
+        cfg_x = self.config.get("window_x")
+        cfg_y = self.config.get("window_y")
+        if isinstance(cfg_x, (int, float)) and isinstance(cfg_y, (int, float)):
+            new_x, new_y, _ = self._validate_and_guard_position(cfg_x, cfg_y, new_size)
             self.setGeometry(new_x, new_y, new_size, new_size)
+            self._anchor_cx = new_x + new_size * 0.5
+            self._anchor_cy = new_y + new_size * 0.5
+        elif new_size != self.width():
+            new_x, new_y, new_w, new_h = compute_anchored_geometry(
+                self._anchor_cx,
+                self._anchor_cy,
+                new_size,
+            )
+            self.setGeometry(new_x, new_y, new_w, new_h)
+
+        desired_ghost = bool(self.config.get("click_through", False))
+        if desired_ghost and self._tray is None:
+            desired_ghost = False
+            self.config["click_through"] = False
+        self._apply_click_through(desired_ghost)
+
+        self._fullscreen_auto_hide = bool(self.config.get("fullscreen_auto_hide", True))
+        if self._fullscreen_auto_hide and self._enable_fullscreen_monitor:
+            self._fullscreen_timer.start()
+        else:
+            self._fullscreen_timer.stop()
+            if self._fullscreen_hidden:
+                self._exit_fullscreen_pause()
 
         new_top = bool(self.config.get("always_on_top", True))
         if new_top != prev_top:
             self._apply_window_flags(new_top)
 
-        self._apply_active_timer()
+        if not self._fullscreen_hidden and not self._user_hidden:
+            self._apply_active_timer()
         self._sync_tray_state()
         self.renderer.show_toast("Config Reloaded")
         self.update()
@@ -823,11 +1241,11 @@ class DesktopVisualizerWidget(QWidget):
         elif key == Qt.Key.Key_Down:
             self.adjust_sensitivity(-0.1)
         elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
-            self.set_scale(self.renderer.scale + 0.10, immediate_cache=False, immediate_save=False)
+            self.set_scale(self._target_scale + 0.10, immediate_cache=False, immediate_save=False)
         elif key == Qt.Key.Key_Minus:
-            self.set_scale(self.renderer.scale - 0.10, immediate_cache=False, immediate_save=False)
+            self.set_scale(self._target_scale - 0.10, immediate_cache=False, immediate_save=False)
         elif key == Qt.Key.Key_0:
-            self.set_scale(1.0, immediate_cache=True, immediate_save=True)
+            self.set_scale(1.0, immediate_cache=False, immediate_save=True)
         elif key == Qt.Key.Key_R:
             self.reload_config()
         elif key == Qt.Key.Key_Escape:
@@ -843,7 +1261,7 @@ class DesktopVisualizerWidget(QWidget):
             event.ignore()
             return
         steps = int(round(delta / 120.0)) if abs(delta) >= 120 else (1 if delta > 0 else -1)
-        self.set_scale(self.renderer.scale + steps * 0.05, immediate_cache=False, immediate_save=False)
+        self.set_scale(self._target_scale + steps * 0.05, immediate_cache=False, immediate_save=False)
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -862,7 +1280,10 @@ class DesktopVisualizerWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            pos = event.globalPosition().toPoint() - self._drag_offset
+            self.setGeometry(pos.x(), pos.y(), self.width(), self.height())
+            self._anchor_cx = pos.x() + self.width() * 0.5
+            self._anchor_cy = pos.y() + self.height() * 0.5
             event.accept()
             return
         if not bool(self.config.get("lock_position", False)) and self._is_point_on_disc(event.position()):
@@ -965,17 +1386,17 @@ class DesktopVisualizerWidget(QWidget):
             theme_menu.addAction(act)
         menu.addMenu(theme_menu)
 
-        # Size presets submenu (live center-anchored scale)
-        size_menu = QMenu(f"Size ({self.renderer.scale:.2f}x)  [Wheel / +/-]", menu)
+        # Size presets submenu (smooth center-anchored scale)
+        size_menu = QMenu(f"Size ({self._target_scale:.2f}x)  [Wheel / +/-]", menu)
         size_menu.setStyleSheet(stylesheet)
         size_group = QActionGroup(size_menu)
         size_group.setExclusive(True)
         for label, preset in SIZE_PRESETS:
             act = QAction(label, size_menu)
             act.setCheckable(True)
-            act.setChecked(abs(self.renderer.scale - preset) < 0.015)
+            act.setChecked(abs(self._target_scale - preset) < 0.015)
             act.triggered.connect(
-                lambda checked=False, val=preset: self.set_scale(val, immediate_cache=True, immediate_save=True)
+                lambda checked=False, val=preset: self.set_scale(val, immediate_cache=False, immediate_save=True)
             )
             size_group.addAction(act)
             size_menu.addAction(act)
@@ -1000,6 +1421,19 @@ class DesktopVisualizerWidget(QWidget):
         act_lock.setChecked(bool(self.config.get("lock_position", False)))
         act_lock.triggered.connect(self.toggle_lock_position)
         menu.addAction(act_lock)
+
+        act_ghost = QAction("Ghost Mode (Click-Through)", menu)
+        act_ghost.setCheckable(True)
+        act_ghost.setChecked(self._click_through)
+        act_ghost.setEnabled(self._tray is not None)
+        act_ghost.triggered.connect(self.toggle_click_through)
+        menu.addAction(act_ghost)
+
+        act_fullscreen = QAction("Auto-Hide on Fullscreen", menu)
+        act_fullscreen.setCheckable(True)
+        act_fullscreen.setChecked(self._fullscreen_auto_hide)
+        act_fullscreen.triggered.connect(self.toggle_fullscreen_auto_hide)
+        menu.addAction(act_fullscreen)
 
         menu.addSeparator()
 
@@ -1052,8 +1486,17 @@ class DesktopVisualizerWidget(QWidget):
             return
         self._closed = True
         try:
+            self._disconnect_screen_signals()
+        except Exception:
+            pass
+        try:
+            self._fullscreen_timer.stop()
+        except Exception:
+            pass
+        try:
             self._scale_cache_timer.stop()
-            if self._scale_save_timer.isActive():
+            if self._scale_save_timer.isActive() or self._is_scale_animating() or self._pending_immediate_save:
+                self._pending_immediate_save = False
                 self._flush_scale_save()
         except Exception:
             pass
